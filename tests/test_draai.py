@@ -877,6 +877,32 @@ class DraaiTests(unittest.TestCase):
             {"type": "MEDIA_STATUS", "status": [{"playerState": "IDLE", "idleReason": "FINISHED"}]})})
         self.assertEqual(fired, [1])
 
+    def test_cast_receiver_app_closed_forgets_transport(self):
+        # The Default Media Receiver closes on its own (idle timeout, another sender).
+        # A stale transportId makes the next LOAD vanish silently and the UI shows a
+        # frozen "PLAYING" at 0:00 — the session must forget the app and relaunch it.
+        sent = []
+        class MockSock:
+            def sendall(self, b): sent.append(b)
+            def close(self): pass
+        sess = sp.CastSession("1.2.3.8", sock_factory=lambda ip, port: MockSock(), autostart=False)
+        sess._handle({"namespace": sp.NS_RECV, "payload": json.dumps({"type": "RECEIVER_STATUS",
+            "status": {"applications": [{"appId": "CC1AD845", "transportId": "tr-1", "sessionId": "s-1"}]}})})
+        sess._handle({"namespace": sp.NS_MED, "payload": json.dumps({"type": "MEDIA_STATUS",
+            "status": [{"mediaSessionId": 4, "playerState": "PLAYING", "currentTime": 3.0}]})})
+        self.assertEqual(sess.status["state"], "PLAYING")
+        # the app closes: RECEIVER_STATUS without our app
+        sess._handle({"namespace": sp.NS_RECV, "payload": json.dumps({"type": "RECEIVER_STATUS",
+            "status": {"volume": {"level": 0.4}}})})
+        self.assertIsNone(sess.transport)
+        self.assertIsNone(sess._media_session_id)
+        self.assertEqual(sess.status["state"], "STOPPED")
+        # the next play must LAUNCH the receiver again rather than LOAD into the void
+        sent.clear()
+        sess.launch_media_receiver = lambda timeout=10: sent.append(b"LAUNCH") or None
+        sess._ensure_app()
+        self.assertIn(b"LAUNCH", sent)
+
     def test_cast_status_exact_position_extrapolated(self):
         # Cast reports a float currentTime about once a second; the engine must hand the
         # UI that precise value moved forward to "now", not a stale whole second.

@@ -292,10 +292,17 @@ class CastSession:
             return
         if ns == NS_RECV and p.get("type") == "RECEIVER_STATUS":
             st = p.get("status", {})
-            for a in st.get("applications", []):
-                if a.get("appId") == CAST_APP:
-                    self.transport = a.get("transportId")
-                    self._session_id = a.get("sessionId")
+            ours = [a for a in st.get("applications", []) if a.get("appId") == CAST_APP]
+            if ours:
+                self.transport = ours[0].get("transportId")
+                self._session_id = ours[0].get("sessionId")
+            elif self.transport:
+                # Our receiver app closed (idle timeout, another sender took over).
+                # Forget it so the next play relaunches it instead of sending LOAD
+                # to a transport that no longer exists, and stop claiming PLAYING.
+                self.transport = self._session_id = self._media_session_id = None
+                self._pos = None
+                self.status.update(state="STOPPED", position="0:00:00")
             vol = st.get("volume", {}).get("level")
             if vol is not None:
                 self.status["volume"] = int(round(vol * 100))
