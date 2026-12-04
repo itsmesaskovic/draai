@@ -10,7 +10,7 @@ import time
 
 from draai.constants import AUDIO_EXTS
 from draai.state import tracks_by_id
-from draai.media import media_url
+from draai.media import media_url, probe_duration
 from draai.util import sec_to_hms, local_ipv4_addrs
 
 
@@ -237,6 +237,7 @@ class CastSession:
         self._req = 0
         self._advance_cb = None      # called when a track finishes (queue auto-advance)
         self._pos = None             # (currentTime float, monotonic time it arrived, playing)
+        self._load_no = 0            # counts LOADs, so a late duration probe can't land on the next track
         self._running = False
         self.status = {"state": "STOPPED", "title": "", "position": "0:00:00",
                        "duration": "0:00:00", "volume": 30, "id": None}
@@ -389,10 +390,17 @@ class CastSession:
 
     def media_load(self, url, content_type, meta):
         t = self._ensure_app()
+        # A new track starts with no position and no duration. The device doesn't
+        # always report media.duration, and keeping the old one made every set
+        # after a 3-minute song show 3:03.
+        self._load_no += 1
+        self._pos = None
+        self.status.update(position="0:00:00", duration="")
         self._send(NS_MED, {"type": "LOAD", "requestId": self._next_req(), "autoplay": True,
                             "media": {"contentId": url, "streamType": "BUFFERED",
                                       "contentType": content_type,
                                       "metadata": dict(meta, metadataType=3)}}, dest=t)
+        return self._load_no
 
     def media_cmd(self, mtype, **kw):
         payload = {"type": mtype, "requestId": self._next_req()}
@@ -453,7 +461,20 @@ def _cast_load_index(ip, sess, idx):
         return
     ct = AUDIO_EXTS.get(t.get("ext"), "audio/mpeg")
     meta = {"title": t.get("title") or "", "artist": t.get("artist") or ""}
-    sess.media_load(media_url(t, ip), ct, meta)
+    load_no = sess.media_load(media_url(t, ip), ct, meta)
+    _in_background(lambda: _learn_duration(sess, load_no, t.get("path")))
+
+
+def _in_background(fn):
+    threading.Thread(target=fn, daemon=True).start()
+
+
+def _learn_duration(sess, load_no, path):
+    """Read the track's length from the file, for when the device doesn't say.
+    A duration the device reports itself still wins."""
+    d = probe_duration(path)
+    if d > 0 and sess._load_no == load_no and not sess.status.get("duration"):
+        sess.status["duration"] = sec_to_hms(d)
 
 
 def _cast_advance(ip):

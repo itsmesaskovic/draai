@@ -12,7 +12,7 @@ import time
 
 from draai import config as _config
 from draai.constants import RESUME_MIN_POS
-from draai.media import find_tool
+from draai.media import find_tool, probe_duration
 from draai.state import config, tracks_by_id, trackinfo, positions, positions_lock
 from draai.util import sec_to_hms
 
@@ -27,7 +27,6 @@ FAST_FAIL_SECS = 1.0        # non-zero exit this soon after spawn = unplayable f
 LOCAL_REFRESH_TTL = 3.0     # seconds; /api/state re-enumerates CoreAudio at most this often
 FFMPEG_CACHE_TTL = 30.0     # seconds; how long a find_tool("ffmpeg") answer is trusted
 STALL_SECS = 5.0            # PLAYING with no progress this long = ffmpeg is hung
-PROBE_TIMEOUT = 10          # seconds for one ffprobe run
 
 _ffmpeg_cache = [0.0, False]            # [checked at (monotonic), found]
 
@@ -647,18 +646,7 @@ _probe_lock = threading.Lock()
 def _probe_duration(path):
     """Seconds via ffprobe, 0.0 when it's missing or fails. (The analysis
     cache holds a duration too, but local.py must not import analysis.)"""
-    ffprobe = find_tool("ffprobe")
-    if not ffprobe:
-        return 0.0
-    try:
-        r = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
-                            "-of", "default=nw=1:nk=1", path],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=PROBE_TIMEOUT)
-        d = float(r.stdout.strip().splitlines()[0])
-        return d if d > 0 else 0.0
-    except Exception:
-        return 0.0
+    return probe_duration(path)
 
 
 def _probe_in_background(tid, path):

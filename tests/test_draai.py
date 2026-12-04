@@ -1026,6 +1026,37 @@ class DraaiTests(unittest.TestCase):
             sp.cast_sessions.pop(ip, None); sp.cast_queues.pop(ip, None)
             for k in (a, b, "c" * 16): sp.tracks_by_id.pop(k, None)
 
+    def test_cast_new_track_never_keeps_previous_duration(self):
+        # Chromecast doesn't always put media.duration in its status. A one-hour set
+        # loaded after a 3:03 song must not inherit 3:03: the duration resets on
+        # LOAD and is learned from the file itself when the device stays silent.
+        class MockSock:
+            def sendall(self, b): pass
+            def close(self): pass
+        ip = "9.9.9.8"
+        sess = sp.CastSession(ip, sock_factory=lambda i, p: MockSock(), autostart=False)
+        sess.transport = "tr-1"; sess._running = True
+        sp.cast_sessions[ip] = sess
+        a = "d" * 16
+        sp.tracks_by_id[a] = {"id": a, "title": "Set", "artist": "X", "ext": ".mp3", "path": "/set.mp3"}
+        spk = {"ip": ip, "port": 8009, "backend": "cast", "uuid": "CAST_y"}
+        sess.status["duration"] = "0:03:03"          # left over from the previous song
+        jobs = []
+        try:
+            with unittest.mock.patch.object(draai.cast, "_in_background", jobs.append), \
+                 unittest.mock.patch.object(draai.cast, "probe_duration", lambda p: 3547.7):
+                sp.cast_play_tracks(spk, [a])
+                self.assertEqual(sess.status["duration"], "")      # never the old 3:03
+                # device status without media.duration keeps it unknown
+                sess._handle({"namespace": sp.NS_MED, "payload": json.dumps({"type": "MEDIA_STATUS",
+                    "status": [{"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 5.0}]})})
+                self.assertEqual(sess.status["duration"], "")
+                for job in jobs: job()                             # the file probe finishes
+                self.assertEqual(sess.status["duration"], sp.sec_to_hms(3547.7))
+        finally:
+            sp.cast_sessions.pop(ip, None); sp.cast_queues.pop(ip, None)
+            sp.tracks_by_id.pop(a, None)
+
     @unittest.skipUnless(sp.find_tool("ffmpeg"), "ffmpeg not installed")
     def test_stereo_analysis_channels(self):
         import wave, struct

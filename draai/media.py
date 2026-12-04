@@ -2,6 +2,7 @@
 import os
 import shutil
 import socket
+import subprocess
 import urllib.parse
 
 from draai import state
@@ -32,3 +33,22 @@ def find_tool(name):
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     return None
+
+
+PROBE_TIMEOUT = 10          # seconds for one ffprobe run
+
+
+def probe_duration(path):
+    """A file's length in seconds via ffprobe; 0.0 when ffprobe is missing or fails."""
+    ffprobe = find_tool("ffprobe")
+    if not ffprobe or not path:
+        return 0.0
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=nw=1:nk=1", path],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=PROBE_TIMEOUT)
+        d = float(r.stdout.strip().splitlines()[0])
+        return d if d > 0 else 0.0
+    except Exception:
+        return 0.0
