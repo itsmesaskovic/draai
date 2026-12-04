@@ -1082,6 +1082,48 @@ class DraaiTests(unittest.TestCase):
             sp.cast_sessions.pop(ip, None); sp.cast_queues.pop(ip, None)
             for k in (a, b, "c" * 16): sp.tracks_by_id.pop(k, None)
 
+    def test_cast_adopts_what_is_already_playing(self):
+        # A fresh engine (restart, brew upgrade) has no queue in memory while the
+        # Chromecast keeps playing one of our files. It must pick that up instead
+        # of saying "Nothing playing".
+        sent = []
+        class MockSock:
+            def sendall(self, b):
+                f = sp.cast_parse_frame(b[4:])
+                sent.append(dict(json.loads(f["payload"]), _dest=f["dest"]))
+            def close(self): pass
+        ip = "9.9.9.7"
+        spk = {"ip": ip, "port": 8009, "backend": "cast", "uuid": "CAST_z"}
+        a = "e" * 16
+        sp.tracks_by_id[a] = {"id": a, "title": "Long set", "artist": "X", "ext": ".mp3", "path": "/set.mp3"}
+        jobs = []
+        try:
+            with unittest.mock.patch.object(draai.cast, "_in_background", jobs.append), \
+                 unittest.mock.patch.object(draai.cast, "CastSession",
+                     lambda ip, port=8009: sp.CastSession(ip, port, sock_factory=lambda i, p: MockSock(), autostart=False)):
+                # no session yet: answer at once, connect in the background
+                self.assertEqual(sp.cast_get_status(spk)["state"], "STOPPED")
+                self.assertEqual(len(jobs), 1)
+                jobs.pop()()
+            sess = sp.cast_sessions[ip]
+            self.assertIn("GET_STATUS", [m.get("type") for m in sent])     # asks what's running
+            sent.clear()
+            sess._handle({"namespace": sp.NS_RECV, "payload": json.dumps({"type": "RECEIVER_STATUS",
+                "status": {"applications": [{"appId": "CC1AD845", "transportId": "tr-7", "sessionId": "s-7"}]}})})
+            self.assertIn(("CONNECT", "tr-7"), [(m.get("type"), m["_dest"]) for m in sent])
+            sess._handle({"namespace": sp.NS_MED, "payload": json.dumps({"type": "MEDIA_STATUS",
+                "status": [{"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 2424.7,
+                            "media": {"contentId": "http://10.0.0.2:8765/media/%s/Long%%20set.mp3" % a,
+                                      "duration": 2887.1}}]})})
+            st = sp.cast_get_status(spk)
+            self.assertEqual((st["state"], st["title"], st["track_id"]), ("PLAYING", "Long set", a))
+            self.assertEqual(st["duration"], sp.sec_to_hms(2887.1))
+            self.assertEqual(sp.cast_queues[ip]["ids"], [a])
+            self.assertIsNotNone(sess._advance_cb)
+        finally:
+            sp.cast_sessions.pop(ip, None); sp.cast_queues.pop(ip, None)
+            sp.tracks_by_id.pop(a, None)
+
     def test_cast_new_track_never_keeps_previous_duration(self):
         # Chromecast doesn't always put media.duration in its status. A one-hour set
         # loaded after a 3:03 song must not inherit 3:03: the duration resets on

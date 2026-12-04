@@ -2,6 +2,7 @@
 CastSession, and cast control + engine-managed queue."""
 import json
 import random
+import re
 import socket
 import ssl
 import struct
@@ -224,6 +225,9 @@ CAST_APP = "CC1AD845"   # Default Media Receiver
 cast_sessions = {}          # ip -> CastSession
 cast_sessions_lock = threading.Lock()
 
+_MEDIA_ID = re.compile(r"/media/([0-9a-f]{16})/")   # our media URL shape -> track id
+
+
 class CastSession:
     def __init__(self, ip, port=8009, sock_factory=None, autostart=True):
         self.ip, self.port = ip, port
@@ -254,6 +258,8 @@ class CastSession:
         self.buf = b""
         self._send(NS_CONN, {"type": "CONNECT"})
         self._send(NS_HB, {"type": "PING"})
+        # Learn about a receiver that's already playing (engine restart, upgrade).
+        self._send(NS_RECV, {"type": "GET_STATUS", "requestId": self._next_req()})
 
     def _send(self, ns, payload, dest="receiver-0"):
         with self.send_lock:
@@ -295,7 +301,15 @@ class CastSession:
             st = p.get("status", {})
             ours = [a for a in st.get("applications", []) if a.get("appId") == CAST_APP]
             if ours:
-                self.transport = ours[0].get("transportId")
+                tid = ours[0].get("transportId")
+                if tid and tid != self.transport:
+                    try:
+                        # needed before the media channel answers us; harmless when
+                        # we launched the app ourselves
+                        self._send(NS_CONN, {"type": "CONNECT"}, dest=tid)
+                    except Exception:
+                        pass
+                self.transport = tid
                 self._session_id = ours[0].get("sessionId")
             elif self.transport:
                 # Our receiver app closed (idle timeout, another sender took over).
@@ -303,7 +317,7 @@ class CastSession:
                 # to a transport that no longer exists, and stop claiming PLAYING.
                 self.transport = self._session_id = self._media_session_id = None
                 self._pos = None
-                self.status.update(state="STOPPED", position="0:00:00")
+                self.status.update(state="STOPPED", position="0:00:00", id=None)
             vol = st.get("volume", {}).get("level")
             if vol is not None:
                 self.status["volume"] = int(round(vol * 100))
@@ -326,6 +340,9 @@ class CastSession:
                         self._pos = (float(ct), time.monotonic(), ps == "PLAYING")
                     except (TypeError, ValueError):
                         pass
+                m = _MEDIA_ID.search(str(stt.get("media", {}).get("contentId") or ""))
+                if m:
+                    self.status["id"] = m.group(1)
                 dur = stt.get("media", {}).get("duration")
                 if dur:
                     self.status["duration"] = sec_to_hms(dur)
@@ -587,9 +604,42 @@ def cast_set_shuffle(spk, on):
         q["idx"] = 0
 
 
+_connecting = set()
+
+
+def _connect_in_background(spk):
+    """Open a session without blocking a status request (a dead device takes
+    seconds to time out). Once connected it reports what's already playing."""
+    ip = spk["ip"]
+    with cast_sessions_lock:
+        if ip in _connecting:
+            return
+        _connecting.add(ip)
+
+    def run():
+        try:
+            cast_session(spk)
+        except Exception:
+            pass
+        finally:
+            with cast_sessions_lock:
+                _connecting.discard(ip)
+    _in_background(run)
+
+
 def cast_get_status(spk):
     ip = spk["ip"]
     sess = cast_sessions.get(ip)
+    if sess is None:
+        _connect_in_background(spk)
+    elif not (cast_queues.get(ip) or {}).get("ids"):
+        # The device plays one of our files but this engine has no queue (it was
+        # restarted): adopt it, so the bar, highlighting and auto-advance carry on.
+        tid = sess.status.get("id")
+        if tid in tracks_by_id:
+            with cast_queues_lock:
+                cast_queues.setdefault(ip, {"ids": [tid], "idx": 0})
+            sess._advance_cb = lambda: _cast_advance(ip)
     q = cast_queues.get(ip, {"ids": [], "idx": 0})
     cur_id = q["ids"][q["idx"]] if q["ids"] and 0 <= q["idx"] < len(q["ids"]) else None
     t = tracks_by_id.get(cur_id) if cur_id else None
