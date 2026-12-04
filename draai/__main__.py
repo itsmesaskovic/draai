@@ -12,7 +12,8 @@ from draai.config import load_config
 from draai.library import scan_all
 from draai.backends import load_positions, refresh_speakers
 from draai.server import DraaiServer, Handler
-from draai.install import install_autostart, running_engine, uninstall_autostart
+from draai.install import (engine_info, install_autostart, is_older, replace_engine,
+                           uninstall_autostart)
 from draai.local import local_shutdown
 from draai.listening import load_listening, load_trackinfo, start_watcher
 
@@ -44,10 +45,20 @@ def main():
         uninstall_autostart()
         return
     if "--headless" not in sys.argv:
-        running = running_engine()
-        if running:
-            print("DRAAI is already running. Opening %s" % running)
-            webbrowser.open(running)
+        running = engine_info()
+        if running and is_older(running["version"], __version__):
+            # e.g. a source engine left running across a `brew upgrade`
+            print("DRAAI %s is running. Switching to %s..." % (running["version"], __version__))
+            outcome, url = replace_engine(running, __version__)
+            if outcome != "free":
+                if outcome == "stuck":
+                    print("The older DRAAI didn't stop, so opening that one. Quit it and run draai again.")
+                print("Opening %s" % url)
+                webbrowser.open(url)
+                return
+        elif running:
+            print("DRAAI is already running. Opening %s" % running["url"])
+            webbrowser.open(running["url"])
             return
     load_config()
     load_positions()

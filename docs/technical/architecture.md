@@ -317,7 +317,12 @@ message instead of raising an import error.
   `main()` silently tries 20 ports in a row (`draai/__main__.py:40-46`),
   a second instance doesn't fail loudly — it just binds the next free
   port and prints a different URL in its own banner. There is no
-  cross-instance lock file.
+  cross-instance lock file. Interactive `draai` (not `--headless`) first
+  asks `engine_info()` (`draai/install.py`): a same-or-newer engine is just
+  opened; an OLDER one is stopped with SIGTERM (PID via `lsof`) and this
+  version takes over — `replace_engine()` waits for brew services'
+  keep_alive to restart a Homebrew engine on the upgraded files instead of
+  starting a second one. The `--headless` service never stops anything.
 - **`_load_ui()`'s cwd-first check is a live-editing convenience, not a
   security boundary.** Anyone who starts DRAAI from a directory
   containing an arbitrary `player_ui.html` gets that file served as the

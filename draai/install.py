@@ -7,8 +7,11 @@ instead of writing our own LaunchAgent.
 """
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import time
 import urllib.request
 
 from draai.constants import PREFERRED_PORT
@@ -26,9 +29,9 @@ def install_kind(path=None):
     return "source"
 
 
-def running_engine(ports=None, timeout=0.5):
-    """URL of a DRAAI engine already running on this Mac, or None.
-    Only counts a server whose /api/state looks like DRAAI's."""
+def engine_info(ports=None, timeout=0.5):
+    """The first DRAAI engine running on this Mac as {"url", "port", "version",
+    "install"}, or None. Only counts a server whose /api/state looks like DRAAI's."""
     for port in ports or range(PREFERRED_PORT, PREFERRED_PORT + 20):
         try:
             with urllib.request.urlopen(
@@ -37,8 +40,61 @@ def running_engine(ports=None, timeout=0.5):
         except Exception:
             continue
         if isinstance(d, dict) and "version" in d and "speakers" in d:
-            return "http://localhost:%d" % port
+            return {"url": "http://localhost:%d" % port, "port": port,
+                    "version": str(d.get("version") or ""), "install": d.get("install")}
     return None
+
+
+def running_engine(ports=None, timeout=0.5):
+    """URL of a DRAAI engine already running on this Mac, or None."""
+    e = engine_info(ports, timeout)
+    return e["url"] if e else None
+
+
+def is_older(version, than):
+    """True when version string `version` comes before `than` (2.9.1 < 2.9.2)."""
+    def key(v):
+        return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.+-]", v or ""))
+    return key(version) < key(than)
+
+
+def listening_pids(port):
+    """PIDs listening on a TCP port, via lsof (always on macOS). [] when unknown."""
+    try:
+        r = subprocess.run(["lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        return [int(x) for x in r.stdout.split() if x.isdigit()]
+    except Exception:
+        return []
+
+
+def replace_engine(old, version, wait=12.0, ports=None, sleep=time.sleep, clock=time.monotonic):
+    """Stop an older running engine so `version` takes over.
+
+    Returns ("replaced", url) when a current engine answers afterwards (brew
+    services' keep_alive restarts the service on the upgraded files),
+    ("free", None) when this process should start the engine itself, or
+    ("stuck", url) when the old engine would not stop."""
+    for pid in listening_pids(old["port"]):
+        if pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)      # the engine exits cleanly on SIGTERM
+            except OSError:
+                pass
+    # Only the brew service comes back by itself; anything else is gone for good.
+    respawns = old.get("install") == "homebrew"
+    deadline = clock() + (wait if respawns else 3.0)
+    while clock() < deadline:
+        e = engine_info(ports)
+        if e is None and not respawns:
+            return "free", None
+        if e and not is_older(e["version"], version):
+            return "replaced", e["url"]
+        sleep(0.25)
+    e = engine_info(ports)
+    if e is None:
+        return "free", None
+    return ("replaced", e["url"]) if not is_older(e["version"], version) else ("stuck", e["url"])
 
 
 def _launch_args():

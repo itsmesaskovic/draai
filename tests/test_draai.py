@@ -594,6 +594,62 @@ class DraaiTests(unittest.TestCase):
             other_srv.shutdown()
         self.assertIsNone(running_engine([dp]))   # nothing listening any more
 
+    def test_version_order(self):
+        from draai.install import is_older
+        self.assertTrue(is_older("2.9.1", "2.9.2"))
+        self.assertTrue(is_older("2.9.9", "2.10.0"))
+        self.assertFalse(is_older("2.9.2", "2.9.2"))
+        self.assertFalse(is_older("3.0.0", "2.9.2"))      # a newer engine is never replaced
+
+    def test_replace_engine_stops_an_older_one(self):
+        """A source engine left running across `brew upgrade`: the new `draai`
+        stops it (SIGTERM) and starts itself on the freed port."""
+        import socket as _s, subprocess as _sp
+        sock = _s.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+        code = ("import json,http.server as h\n"
+                "class H(h.BaseHTTPRequestHandler):\n"
+                "  def do_GET(s):\n"
+                "    b=json.dumps({'version':'2.9.1','speakers':[],'install':'source'}).encode()\n"
+                "    s.send_response(200); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)\n"
+                "  def log_message(s,*a): pass\n"
+                "h.HTTPServer(('127.0.0.1',%d),H).serve_forever()\n" % port)
+        proc = _sp.Popen([sys.executable, "-c", code])
+        try:
+            from draai.install import engine_info, replace_engine
+            for _ in range(50):
+                old = engine_info([port])
+                if old: break
+                time.sleep(0.1)
+            self.assertEqual(old["version"], "2.9.1")
+            self.assertEqual(replace_engine(old, "2.9.2", ports=[port]), ("free", None))
+            self.assertIsNotNone(proc.wait(timeout=5))     # it exited
+            self.assertIsNone(engine_info([port]))
+        finally:
+            if proc.poll() is None: proc.kill()
+
+    def test_replace_engine_waits_for_brew_service_restart(self):
+        """The brew service has keep_alive: once stopped, launchd brings it back
+        on the upgraded files. Open that one rather than starting a second engine."""
+        import draai.install as inst
+        old = {"url": "http://localhost:8765", "port": 8765, "version": "2.9.1", "install": "homebrew"}
+        answers = [None, None, dict(old, version="2.9.2")]
+        killed, t = [], [0.0]
+        with unittest.mock.patch.object(inst, "listening_pids", lambda p: [999999]), \
+             unittest.mock.patch.object(inst.os, "kill", lambda pid, sig: killed.append(pid)), \
+             unittest.mock.patch.object(inst, "engine_info", lambda ports=None, timeout=0.5: answers.pop(0) if answers else None):
+            out = inst.replace_engine(old, "2.9.2", sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                      clock=lambda: t[0])
+        self.assertEqual(killed, [999999])
+        self.assertEqual(out, ("replaced", "http://localhost:8765"))
+        # an old engine that will not stop is opened, never doubled up
+        still = dict(old, install="source")
+        t[0] = 0.0
+        with unittest.mock.patch.object(inst, "listening_pids", lambda p: []), \
+             unittest.mock.patch.object(inst, "engine_info", lambda ports=None, timeout=0.5: still):
+            out = inst.replace_engine(still, "2.9.2", sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                      clock=lambda: t[0])
+        self.assertEqual(out, ("stuck", "http://localhost:8765"))
+
     def test_manifest_and_icons_served(self):
         """Chrome's 'Install DRAAI' needs a manifest with real PNG icons."""
         httpd = sp.ThreadingHTTPServer(("127.0.0.1", 0), sp.Handler)
