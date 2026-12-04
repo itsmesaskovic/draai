@@ -22,7 +22,7 @@ function applyStatus(s,tSend,tRecv){ A.status=s||A.status; const st=A.status.sta
   const title=A.status.title||"Nothing playing";
   $("#dockTitle").textContent=title;
   const spk=A.speaker?A.speaker.name:"—";
-  $("#dockSpeaker").textContent=(st==="STOPPED"&&!A.status.title)?"Pick a room to begin":spk;
+  $("#dockSpeaker").textContent=A.speaker?spk:"Pick a room to begin";
   $("#npSpeaker").textContent=spk;
   if(document.activeElement!==$("#volSlider")) setSlider($("#volSlider"),A.status.volume);
   if(document.activeElement!==$("#npVol")) setSlider($("#npVol"),A.status.volume);
