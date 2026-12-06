@@ -34,7 +34,7 @@ if ROOT not in sys.path:
 
 from draai.analysis import ANALYSIS_DIR, ANALYSIS_VERSION   # noqa: E402  (after sys.path)
 from draai.constants import CONFIG_PATH, RESUME_MIN_TRACK   # noqa: E402
-from draai.library import read_tags                         # noqa: E402
+from draai.library import _scan_root, _tags_mp3             # noqa: E402
 from draai.media import find_tool                           # noqa: E402
 
 KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
@@ -176,27 +176,27 @@ def track_id(path):
 
 
 def find_candidates(folders, min_seconds=600):
-    """Long VBR mp3s under the library folders, sorted by path."""
+    """Long VBR mp3s among the files DRAAI's own library scan lists (so
+    hidden files and folders are skipped exactly as DRAAI skips them),
+    sorted by path."""
     out = []
     for folder in folders:
-        for root, _dirs, names in os.walk(folder):
-            for name in names:
-                if not name.lower().endswith(".mp3"):
+        for t in _scan_root(folder, len(folders) > 1):
+            path = t["path"]
+            if t.get("ext") != ".mp3":
+                continue
+            try:
+                kind = header_kind(path)
+                if kind == "info":
+                    continue                        # already CBR
+                if kind == "none" and len(frame_stats(path, 3000).bitrates) <= 1:
+                    continue                        # headerless CBR
+                seconds = duration_seconds(path)
+                if seconds < min_seconds:
                     continue
-                path = os.path.join(root, name)
-                try:
-                    kind = header_kind(path)
-                    if kind == "info":
-                        continue                        # already CBR
-                    if kind == "none" and len(frame_stats(path, 3000).bitrates) <= 1:
-                        continue                        # headerless CBR
-                    seconds = duration_seconds(path)
-                    if seconds < min_seconds:
-                        continue
-                    out.append(Candidate(path, folder, seconds,
-                                         os.path.getsize(path), kind))
-                except (OSError, ValueError):
-                    continue
+                out.append(Candidate(path, folder, seconds, os.path.getsize(path), kind))
+            except Exception:
+                continue                            # unreadable/malformed: leave it be
     return sorted(out, key=lambda c: c.path)
 
 
@@ -212,9 +212,15 @@ def _get_json(url, timeout):
         return json.load(r)
 
 
-def busy_track_ids(ports=ENGINE_PORTS, timeout=1.0):
+class EngineUnsure(RuntimeError):
+    """A DRAAI engine is running but couldn't say what a speaker plays."""
+
+
+def busy_track_ids(ports=ENGINE_PORTS, timeout=10.0):
     """Track ids a DRAAI engine on this Mac is playing or has paused.
-    Read-only: asks /api/state and /api/status, starts nothing."""
+    Read-only: asks /api/state and /api/status, starts nothing. Raises
+    EngineUnsure when an engine answers but a speaker's status doesn't come
+    (the engine's own speaker calls may take up to 8 s)."""
     busy = set()
     for port in ports:
         base = "http://127.0.0.1:%d" % port
@@ -227,7 +233,8 @@ def busy_track_ids(ports=ENGINE_PORTS, timeout=1.0):
                 st = _get_json("%s/api/status?speaker=%s" % (
                     base, urllib.parse.quote(spk.get("uuid", ""))), timeout)
             except Exception:
-                continue
+                raise EngineUnsure("DRAAI didn\u2019t say what \u201c%s\u201d is playing"
+                                   % (spk.get("name") or spk.get("uuid") or "a speaker"))
             if st.get("track_id") and st.get("state") != "STOPPED":
                 busy.add(st["track_id"])
     return busy
@@ -252,40 +259,130 @@ def _copy_into(src, dst_handle):
     dst_handle.truncate()
 
 
+MARKER_SUFFIX = ".pending"     # next to a backup while its original is being rewritten
+
+
+def _same_bytes(a, b):
+    import filecmp
+    return filecmp.cmp(a, b, shallow=False)
+
+
+def _flush_to_disk(path):
+    """Make sure the file's bytes are on the disk itself, not in a cache."""
+    import fcntl
+    with open(path, "rb") as f:
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+        else:
+            os.fsync(f.fileno())
+
+
+def _write_marker(backup, path):
+    with open(backup + MARKER_SUFFIX, "w") as f:
+        json.dump({"path": path}, f)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def pending_markers(backup_root):
+    """Originals whose rewrite started but never finished (sorted)."""
+    out = []
+    for root, _dirs, names in os.walk(backup_root):
+        for name in names:
+            if name.endswith(MARKER_SUFFIX):
+                try:
+                    with open(os.path.join(root, name)) as f:
+                        out.append(json.load(f)["path"])
+                except (OSError, ValueError, KeyError):
+                    continue
+    return sorted(out)
+
+
+def _restore(backup, path):
+    """Write the backup's bytes back into the original file; True if they match."""
+    bst = os.stat(backup)
+    with open(path, "r+b" if os.path.exists(path) else "wb") as f:
+        _copy_into(backup, f)
+    os.utime(path, ns=(bst.st_atime_ns, bst.st_mtime_ns))
+    return _same_bytes(backup, path)
+
+
+def recover_interrupted(backup_root):
+    """Put back every original whose rewrite was cut off (power loss, a
+    killed run). Returns [(path, None or the reason it couldn't)]."""
+    results = []
+    for root, _dirs, names in os.walk(backup_root):
+        for name in sorted(names):
+            if not name.endswith(MARKER_SUFFIX):
+                continue
+            marker = os.path.join(root, name)
+            backup = marker[:-len(MARKER_SUFFIX)]
+            try:
+                with open(marker) as f:
+                    path = json.load(f)["path"]
+            except (OSError, ValueError, KeyError):
+                continue
+            try:
+                if not os.path.isfile(backup):
+                    raise OSError("its backup is missing")
+                if not _restore(backup, path):
+                    raise OSError("the restored copy didn\u2019t match its backup")
+                os.remove(marker)
+                results.append((path, None))
+            except OSError as e:
+                results.append((path, "couldn\u2019t restore it (%s); the original is at %s"
+                                % (getattr(e, "strerror", None) or e, backup)))
+    return sorted(results)
+
+
 def replace_in_place(path, new_path, folder, backup_root):
     """Copy the original to the backup folder, then write new_path's bytes
     INTO the existing file. Same inode, so its birth time (DRAAI's "added"
-    date) stays; mtime is put back too. Returns the backup's path."""
+    date) stays; mtime is put back too. A marker next to the backup lives
+    for exactly the duration of the rewrite, so a run cut off by a crash or
+    power loss is repaired by recover_interrupted. Returns the backup's path."""
     name = os.path.basename(path)
     backup = backup_path(path, folder, backup_root)
     if os.path.exists(backup):
-        raise RuntimeError("A backup of \u201c%s\u201d already exists in %s, so it was "
-                           "left alone." % (name, os.path.dirname(backup)))
-    st = os.stat(path)
-    try:
-        os.makedirs(os.path.dirname(backup), exist_ok=True)
-        shutil.copy2(path, backup)
-    except OSError as e:
+        if not _same_bytes(backup, path):
+            raise RuntimeError("A different backup of \u201c%s\u201d already exists in %s, "
+                               "so it was left alone." % (name, os.path.dirname(backup)))
+    else:
         try:
-            os.remove(backup)               # our own half-written copy, not the original
-        except OSError:
-            pass
-        raise RuntimeError("Couldn\u2019t make a backup of \u201c%s\u201d (%s), so it was "
-                           "left alone." % (name, e.strerror or e))
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            shutil.copy2(path, backup)
+        except OSError as e:
+            try:
+                os.remove(backup)           # our own half-written copy, not the original
+            except OSError:
+                pass
+            raise RuntimeError("Couldn\u2019t make a backup of \u201c%s\u201d (%s), so it "
+                               "was left alone." % (name, e.strerror or e))
+    _flush_to_disk(backup)
+    st = os.stat(path)
+    _write_marker(backup, path)
     try:
         with open(path, "r+b") as f:
             _copy_into(new_path, f)
-    except OSError as e:
+        if not _same_bytes(path, new_path):
+            raise OSError("the written file didn\u2019t match the converted one")
+    except BaseException as e:              # incl. Ctrl-C: never leave a half-written set
         try:
-            with open(path, "r+b") as f:     # put the original back
-                _copy_into(backup, f)
-            restored = "it was restored"
-        except OSError:
-            restored = "the original is safe at %s" % backup
-        raise RuntimeError("Writing the converted \u201c%s\u201d failed (%s); %s."
-                           % (name, e.strerror or e, restored))
-    finally:
+            restored = _restore(backup, path)
+        except BaseException:
+            restored = False
+        if restored:
+            os.remove(backup + MARKER_SUFFIX)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if not isinstance(e, OSError):
+            raise
+        raise RuntimeError("Writing the converted \u201c%s\u201d failed (%s); %s."
+                           % (name, e.strerror or e,
+                              "it was restored" if restored else
+                              "the original is safe at %s and will be put back on the "
+                              "next --apply run" % backup))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.remove(backup + MARKER_SUFFIX)
     return backup
 
 
@@ -351,6 +448,15 @@ def alignment_offset(ffmpeg, path, cache_amp, t, step=ENV_STEP):
     return best_k - k0 if best_k is not None and best_r >= ALIGN_MIN_R else None
 
 
+def _tags(path):
+    """DRAAI's own mp3 tag reader, whatever the file is called (the converted
+    file has a temp name, and read_tags picks its parser by extension)."""
+    try:
+        return _tags_mp3(path, False)
+    except Exception:
+        return {}
+
+
 def verify(src, dst, ffmpeg=None, cache_amp=None):
     """Problems with the converted file, as sentences; [] means safe to use."""
     problems = []
@@ -360,7 +466,7 @@ def verify(src, dst, ffmpeg=None, cache_amp=None):
     if abs(d_dst - d_src) > DURATION_SLACK:
         problems.append("The converted file\u2019s length changed (%.2f s \u2192 %.2f s)."
                         % (d_src, d_dst))
-    t_src, t_dst = read_tags(src), read_tags(dst)
+    t_src, t_dst = _tags(src), _tags(dst)
     lost = [TAG_WORDS[k] for k in TAG_KEYS if t_src.get(k) != t_dst.get(k)]
     if lost:
         problems.append("The converted file lost or changed its %s." % ", ".join(lost))
@@ -407,23 +513,39 @@ def _cache_amp(path):
     return data.get("amp") if data.get("v") == ANALYSIS_VERSION else None
 
 
+def _busy_reason(c):
+    """None when DRAAI isn't playing this set, else why it's skipped."""
+    try:
+        busy = busy_track_ids()
+    except EngineUnsure as e:
+        return ("couldn\u2019t tell whether DRAAI is playing it (%s). Stop playback or "
+                "quit DRAAI and run again" % e)
+    return "it is playing in DRAAI right now" if track_id(c.path) in busy else None
+
+
 def _convert_one(ffmpeg, c, backup_root):
-    """None when converted, else the reason (a sentence)."""
+    """("converted" | "skipped" | "failed", reason or None)."""
     tmp = c.path + TMP_SUFFIX
     try:
+        why = _busy_reason(c)
+        if why:
+            return "skipped", why
         r = subprocess.run(cbr_argv(ffmpeg, c.path, tmp), capture_output=True, text=True)
         if r.returncode != 0 or not os.path.isfile(tmp):
             lines = [l for l in (r.stderr or "").strip().splitlines() if l.strip()]
-            return "ffmpeg couldn\u2019t convert it" + (": " + lines[-1] if lines else ".")
+            return "failed", "ffmpeg couldn\u2019t convert it" + (": " + lines[-1] if lines else ".")
         problems = verify(c.path, tmp, ffmpeg, _cache_amp(c.path))
         if problems:
-            return " ".join(problems)
+            return "failed", " ".join(problems)
+        why = _busy_reason(c)               # encoding can take minutes: ask again
+        if why:
+            return "skipped", why
         replace_in_place(c.path, tmp, c.folder, backup_root)
-        return None
+        return "converted", None
     except RuntimeError as e:
-        return str(e)
-    except OSError as e:
-        return "It couldn\u2019t be converted (%s)." % (e.strerror or e)
+        return "failed", str(e)
+    except Exception as e:
+        return "failed", "It couldn\u2019t be converted (%s)." % (getattr(e, "strerror", None) or e)
     finally:
         try:
             os.remove(tmp)
@@ -442,6 +564,19 @@ def main(argv=None):
     ap.add_argument("--min-minutes", type=float, default=RESUME_MIN_TRACK / 60,
                     help="only sets at least this long (default: %(default)g)")
     args = ap.parse_args(argv)
+
+    pending = pending_markers(args.backup)
+    if pending and not args.apply:
+        print("%d set(s) were interrupted during an earlier run and are not playable "
+              "as they are:" % len(pending))
+        for p in pending:
+            print("  " + p)
+        print("Run with --apply to restore them from %s first.\n" % args.backup)
+    elif pending:
+        for path, why in recover_interrupted(args.backup):
+            print(("Restored \u201c%s\u201d from its backup (an earlier run was interrupted)."
+                   % os.path.basename(path)) if not why else
+                  ("Couldn\u2019t restore \u201c%s\u201d: %s." % (os.path.basename(path), why)))
 
     folders = _library_folders()
     found = find_candidates(folders, args.min_minutes * 60)
@@ -472,17 +607,16 @@ def main(argv=None):
     for n, c in enumerate(found, 1):
         name = os.path.relpath(c.path, c.folder)
         print("[%d/%d] %s \u2026 " % (n, len(found), name), end="", flush=True)
-        if track_id(c.path) in busy_track_ids():
-            skipped.append((name, "it is playing in DRAAI right now"))
-            print("skipped (playing in DRAAI right now)", flush=True)
-            continue
-        reason = _convert_one(ffmpeg, c, args.backup)
-        if reason:
-            failed.append((name, reason))
-            print("not converted: " + reason, flush=True)
-        else:
+        status, reason = _convert_one(ffmpeg, c, args.backup)
+        if status == "converted":
             converted.append(name)
             print("done", flush=True)
+        elif status == "skipped":
+            skipped.append((name, reason))
+            print("skipped: " + reason, flush=True)
+        else:
+            failed.append((name, reason))
+            print("not converted: " + reason, flush=True)
 
     print("\nConverted %d, skipped %d, not converted %d."
           % (len(converted), len(skipped), len(failed)))
