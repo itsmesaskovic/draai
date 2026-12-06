@@ -12,3 +12,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tests/test_draai.py
+      - run: python tests/test_convert_vbr.py

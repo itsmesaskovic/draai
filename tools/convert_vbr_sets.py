@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Convert long VBR mp3 sets in the DRAAI library to 320 kbps CBR, in place.
+
+Why: speakers (Sonos, Cast's Chromium) guess a seek's byte offset in a VBR
+mp3 from its coarse Xing TOC and land 5-15 s away from the time they report,
+so DRAAI's waveform, beat grid and video drift from the audio after a seek.
+In a CBR file time maps linearly to bytes. New yt-dlp imports are CBR
+already; this fixes the sets imported before that.
+
+The path stays the same, so the track id (and with it the analysis cache,
+resume positions, playlists, listening history) stays valid. Originals are
+copied to a backup folder first; this script never deletes them.
+
+    python3 tools/convert_vbr_sets.py            # dry run: list what would change
+    python3 tools/convert_vbr_sets.py --apply    # convert
+
+Stdlib only; uses your own ffmpeg.
+"""
+import collections
+import hashlib
+import mmap
+import os
+import struct
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+SAMPLE_RATES = (44100, 48000, 32000)
+SAMPLES_PER_FRAME = 1152
+SYNC_SEARCH = 65536          # give up after this many bytes without a frame
+
+FrameStats = collections.namedtuple("FrameStats", "frames sample_rate bitrates")
+Candidate = collections.namedtuple("Candidate", "path folder seconds size kind")
+
+
+# ----------------------------------------------------------------------------
+# mp3 frames and headers (MPEG-1 Layer III, which is what LAME/yt-dlp write)
+# ----------------------------------------------------------------------------
+
+def audio_start(f):
+    """Offset just past the ID3v2 tag (0 without one)."""
+    f.seek(0)
+    head = f.read(10)
+    if len(head) == 10 and head[:3] == b"ID3":
+        size = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
+        return 10 + size + (10 if head[5] & 0x10 else 0)   # + footer
+    return 0
+
+
+def _parse_header(b, i):
+    """(frame length, kbps, sample rate) for an MPEG-1 Layer III header at
+    b[i], or None."""
+    if i + 4 > len(b) or b[i] != 0xFF or (b[i + 1] & 0xFE) != 0xFA:
+        return None                     # not sync + MPEG-1 + Layer III
+    bi, si, pad = b[i + 2] >> 4, (b[i + 2] >> 2) & 3, (b[i + 2] >> 1) & 1
+    if bi in (0, 15) or si == 3:
+        return None                     # free format / bad index
+    kbps, sr = KBPS[bi], SAMPLE_RATES[si]
+    return 144000 * kbps // sr + pad, kbps, sr
+
+
+def _first_frame(b, start):
+    """Offset of the first valid frame at or after start, or -1."""
+    end = min(len(b), start + SYNC_SEARCH)
+    i = start
+    while i < end:
+        if _parse_header(b, i):
+            return i
+        i += 1
+    return -1
+
+
+def _vbr_header(b, i):
+    """(kind, frame count or None) of the Xing/Info/VBRI header in the frame
+    at b[i]; ("none", None) when it's a plain audio frame."""
+    head = bytes(b[i:i + 200])
+    for tag, kind in ((b"Xing", "xing"), (b"Info", "info")):
+        j = head.find(tag)
+        if j >= 0:
+            flags = struct.unpack(">I", head[j + 4:j + 8])[0]
+            frames = struct.unpack(">I", head[j + 8:j + 12])[0] if flags & 1 else None
+            return kind, frames
+    if head[36:40] == b"VBRI":
+        return "vbri", struct.unpack(">I", head[50:54])[0]
+    return "none", None
+
+
+def _open_map(path):
+    f = open(path, "rb")
+    try:
+        if os.fstat(f.fileno()).st_size == 0:
+            return f, b""
+        return f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    except Exception:
+        f.close()
+        raise
+
+
+def _scan(path):
+    """(kind, header frame count, offset of the first audio frame, mmap, file)."""
+    f, b = _open_map(path)
+    i = _first_frame(b, audio_start(f))
+    if i < 0:
+        return "none", None, -1, b, f
+    kind, frames = _vbr_header(b, i)
+    if kind != "none":
+        i += _parse_header(b, i)[0]     # skip the header frame itself
+    return kind, frames, i, b, f
+
+
+def _close(b, f):
+    if isinstance(b, mmap.mmap):
+        b.close()
+    f.close()
+
+
+def header_kind(path):
+    """"xing" | "info" | "vbri" | "none", read from the first frame."""
+    kind, _frames, _i, b, f = _scan(path)
+    _close(b, f)
+    return kind
+
+
+def frame_stats(path, max_frames=None):
+    """Walk the audio frames (not the Xing/Info/VBRI frame)."""
+    _kind, _frames, i, b, f = _scan(path)
+    frames, sr, rates = 0, 0, set()
+    try:
+        while i >= 0 and (max_frames is None or frames < max_frames):
+            h = _parse_header(b, i)
+            if not h:
+                i = _first_frame(b, i + 1)      # garbage between frames: resync
+                continue
+            length, kbps, sr = h
+            if i + length > len(b):
+                break                           # truncated last frame
+            frames += 1
+            rates.add(kbps)
+            i += length
+    finally:
+        _close(b, f)
+    return FrameStats(frames, sr, rates)
+
+
+def duration_seconds(path):
+    """From the Xing/Info/VBRI frame count when there is one, else by
+    walking the frames."""
+    _kind, frames, i, b, f = _scan(path)
+    try:
+        h = _parse_header(b, i) if i >= 0 else None
+        sr = h[2] if h else 0
+    finally:
+        _close(b, f)
+    if not frames or not sr:
+        st = frame_stats(path)
+        frames, sr = st.frames, st.sample_rate
+    return frames * SAMPLES_PER_FRAME / sr if sr else 0.0
+
+
+def track_id(path):
+    """Same id draai/library.py gives the file."""
+    return hashlib.sha1(path.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def find_candidates(folders, min_seconds=600):
+    """Long VBR mp3s under the library folders, sorted by path."""
+    out = []
+    for folder in folders:
+        for root, _dirs, names in os.walk(folder):
+            for name in names:
+                if not name.lower().endswith(".mp3"):
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    kind = header_kind(path)
+                    if kind == "info":
+                        continue                        # already CBR
+                    if kind == "none" and len(frame_stats(path, 3000).bitrates) <= 1:
+                        continue                        # headerless CBR
+                    seconds = duration_seconds(path)
+                    if seconds < min_seconds:
+                        continue
+                    out.append(Candidate(path, folder, seconds,
+                                         os.path.getsize(path), kind))
+                except (OSError, ValueError):
+                    continue
+    return sorted(out, key=lambda c: c.path)

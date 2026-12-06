@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Tests for tools/convert_vbr_sets.py (VBR sets -> 320 kbps CBR, in place).
+
+Run from the repository root:   python3 tests/test_convert_vbr.py
+
+No ffmpeg, no network, no speakers: mp3 files are hand-built from frame
+headers, and ffmpeg/engine calls are faked.
+"""
+import hashlib
+import importlib.util
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+sys.path.insert(0, ROOT)
+
+_spec = importlib.util.spec_from_file_location(
+    "cvs", os.path.join(ROOT, "tools", "convert_vbr_sets.py"))
+cvs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cvs)
+
+KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+SR_INDEX = {44100: 0, 48000: 1, 32000: 2}
+
+
+def frame(kbps, sample_rate=48000, body=b""):
+    """One MPEG-1 Layer III frame (no CRC, no padding), zero-filled."""
+    hdr = bytes([0xFF, 0xFB, (KBPS.index(kbps) << 4) | (SR_INDEX[sample_rate] << 2), 0xC4])
+    length = 144000 * kbps // sample_rate
+    data = hdr + body
+    return data + b"\0" * (length - len(data))
+
+
+def make_mp3(path, bitrates_kbps, tag=b"Xing", id3=True, sample_rate=48000):
+    """Write a fake mp3: optional ID3v2 header, optional Xing/Info/VBRI
+    header frame (frame count = number of audio frames), then one audio
+    frame per bitrate."""
+    out = b""
+    if id3:
+        out += b"ID3\x03\x00\x00\x00\x00\x00\x00"
+    if tag is not None:
+        if tag == b"VBRI":
+            body = b"\0" * 32 + b"VBRI" + b"\0" * 6 + struct.pack(">II", 0, len(bitrates_kbps))
+        else:
+            body = b"\0" * 32 + tag + struct.pack(">II", 1, len(bitrates_kbps))
+        out += frame(128, sample_rate, body)
+    for k in bitrates_kbps:
+        out += frame(k, sample_rate)
+    with open(path, "wb") as f:
+        f.write(out)
+    return path
+
+
+def library_id(path):
+    """The track id draai/library.py gives a file."""
+    return hashlib.sha1(path.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def p(self, *parts):
+        path = os.path.join(self.tmp, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+
+class HeadersAndCandidates(Tmp):
+    def test_header_kinds(self):
+        for tag, kind in ((b"Xing", "xing"), (b"Info", "info"),
+                          (b"VBRI", "vbri"), (None, "none")):
+            path = make_mp3(self.p("%s.mp3" % kind), [128] * 5, tag=tag)
+            self.assertEqual(cvs.header_kind(path), kind)
+
+    def test_frame_stats_counts_frames_and_bitrates(self):
+        path = make_mp3(self.p("a.mp3"), [128, 320, 192] * 10)
+        st = cvs.frame_stats(path)
+        self.assertEqual(st.frames, 30)
+        self.assertEqual(st.bitrates, {128, 192, 320})
+        self.assertEqual(st.sample_rate, 48000)
+
+    def test_duration_from_xing_frames(self):
+        path = make_mp3(self.p("a.mp3"), [128] * 1000)
+        self.assertAlmostEqual(cvs.duration_seconds(path), 24.0, places=3)
+
+    def test_find_candidates_picks_long_vbr_only(self):
+        lib = os.path.dirname(self.p("lib", "x"))
+        long_n = 500                                   # 500 frames = 12 s at 48 kHz
+        want = {
+            make_mp3(self.p("lib", "long-xing.mp3"), [128, 192] * (long_n // 2)),
+            make_mp3(self.p("lib", "sub", "headerless-vbr.mp3"), [128, 256] * (long_n // 2), tag=None),
+        }
+        make_mp3(self.p("lib", "long-info.mp3"), [320] * long_n, tag=b"Info")
+        make_mp3(self.p("lib", "short-xing.mp3"), [128, 192] * 100)          # ~5 s
+        make_mp3(self.p("lib", "headerless-cbr.mp3"), [320] * long_n, tag=None)
+        with open(self.p("lib", "set.flac"), "wb") as f:
+            f.write(b"fLaC" + b"\0" * 100)
+        found = cvs.find_candidates([lib], min_seconds=10)
+        self.assertEqual({c.path for c in found}, want)
+        for c in found:
+            self.assertEqual(c.folder, lib)
+            self.assertGreaterEqual(c.seconds, 10)
+            self.assertEqual(c.size, os.path.getsize(c.path))
+        self.assertEqual([c.path for c in found], sorted(c.path for c in found))
+
+    def test_info_header_is_not_a_candidate(self):
+        lib = os.path.dirname(self.p("lib", "a.mp3"))
+        path = make_mp3(self.p("lib", "a.mp3"), [128, 192] * 300)
+        self.assertEqual(len(cvs.find_candidates([lib], min_seconds=10)), 1)
+        make_mp3(path, [320] * 600, tag=b"Info")          # what --apply leaves behind
+        self.assertEqual(cvs.find_candidates([lib], min_seconds=10), [])
+
+    def test_track_id_matches_library_for_unicode_path(self):
+        path = self.p("𝗟𝗮𝗱𝘆 𝗧𝗲𝘀𝘀 🔥.mp3")
+        self.assertEqual(cvs.track_id(path), library_id(path))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
