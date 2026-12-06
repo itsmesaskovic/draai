@@ -114,10 +114,15 @@ def start_import_job(url):
             # Staging in temp means nothing partial ever reaches the library, and the
             # temp dir is always removed, success or fail.
             tmp = tempfile.mkdtemp(prefix="draai-yt-")
+            # 320K = constant bitrate, NOT VBR quality 0. Speakers (Sonos, Cast's
+            # Chromium) guess a seek's byte offset in a VBR mp3 from its coarse
+            # Xing TOC and land seconds off the clock they report, so the
+            # waveform and beat grid drift from the audio after every seek. In a
+            # CBR file time maps linearly to bytes: a seek lands within a frame.
             try:
                 r = subprocess.run(
                     [ytdlp, "--no-playlist", "-x", "--audio-format", "mp3",
-                     "--audio-quality", "0", "--ffmpeg-location", ffmpeg,
+                     "--audio-quality", "320K", "--ffmpeg-location", ffmpeg,
                      "--embed-metadata", "--embed-thumbnail",
                      "--convert-thumbnails", "jpg",
                      "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url],

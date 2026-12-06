@@ -181,10 +181,15 @@ the "no site-specific downloader code" rule.
   `yt-dlp` binary: first `yt-dlp --no-playlist --print title <url>`
   (best-effort, just for a UI label,
   `draai/importer.py:37-44`), then the real extraction:
-  `yt-dlp --no-playlist -x --audio-format mp3 --audio-quality 0
+  `yt-dlp --no-playlist -x --audio-format mp3 --audio-quality 320K
   --ffmpeg-location <ffmpeg> --embed-metadata --embed-thumbnail
   --convert-thumbnails jpg -o "<Imported>/%(title)s.%(ext)s" <url>`
   (`draai/importer.py:49-55`) — exactly the flags CLAUDE.md documents.
+  `320K` makes a constant-bitrate mp3 on purpose. With the old `0` (LAME V0
+  VBR), Sonos and Cast estimate a seek's byte offset from the coarse Xing TOC
+  and land 5-15 s away from the time they report in an hour-long set, so the
+  waveform and beat grid drift from the audio after a seek. CBR seeks land
+  within a frame. Files are about 30% bigger (2.4 MB/min).
   Output always goes to `<first configured library folder>/Imported/`
   (`draai/importer.py:45-48`; falls back to `~/Music/Imported` if no
   folders are configured), created with `os.makedirs(..., exist_ok=True)`.

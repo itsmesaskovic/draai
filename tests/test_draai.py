@@ -715,6 +715,44 @@ class DraaiTests(unittest.TestCase):
         finally:
             imp.find_tool, imp.subprocess.run = old_find, old_run
 
+    def test_import_asks_ytdlp_for_cbr_mp3(self):
+        """Imports are constant-bitrate (320K, not VBR quality 0): players
+        estimate a seek's byte offset in a VBR mp3 and land seconds away from
+        the clock (Chromium/Cast: 7-12 s in an hour-long set), so the waveform
+        drifts from the audio. CBR seeks land within a frame."""
+        imp = draai.importer
+        lib = tempfile.mkdtemp()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "-x" in cmd:
+                out = cmd[cmd.index("-o") + 1].replace("%(title)s.%(ext)s", "Set.mp3")
+                open(out, "wb").close()
+            return types.SimpleNamespace(returncode=0, stdout="Set\n", stderr="")
+
+        old = imp.find_tool, imp.subprocess.run, imp.scan_all, imp.config.get("folders")
+        imp.find_tool = lambda n: "/opt/homebrew/bin/" + n
+        imp.subprocess.run, imp.scan_all = fake_run, lambda: None
+        imp.config["folders"] = [lib]
+        try:
+            job_id = imp.start_import_job("https://example.com/watch?v=x")
+            for _ in range(100):
+                if imp.yt_jobs[job_id]["status"] != "working":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(imp.yt_jobs[job_id]["status"], "done")
+            extract = [c for c in calls if "-x" in c][0]
+            self.assertEqual(extract[extract.index("--audio-quality") + 1], "320K")
+            self.assertTrue(os.path.exists(os.path.join(lib, "Imported", "Set.mp3")))
+        finally:
+            imp.find_tool, imp.subprocess.run, imp.scan_all = old[:3]
+            if old[3] is None:
+                imp.config.pop("folders", None)
+            else:
+                imp.config["folders"] = old[3]
+            shutil.rmtree(lib, ignore_errors=True)
+
     def test_tool_install_failure_is_a_sentence(self):
         imp = draai.importer
         old_find, old_run = imp.find_tool, imp.subprocess.run
