@@ -23,6 +23,7 @@ import mmap
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
@@ -30,6 +31,8 @@ import urllib.request
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+from draai.library import read_tags          # noqa: E402  (after the sys.path line)
 
 KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 SAMPLE_RATES = (44100, 48000, 32000)
@@ -281,3 +284,87 @@ def replace_in_place(path, new_path, folder, backup_root):
     finally:
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     return backup
+
+
+# ----------------------------------------------------------------------------
+# encoding and checking the result before anything is replaced
+# ----------------------------------------------------------------------------
+
+TAG_KEYS = ("title", "artist", "album", "has_art", "source_url")
+TAG_WORDS = {"title": "title", "artist": "artist", "album": "album",
+             "has_art": "cover art", "source_url": "source link"}
+DURATION_SLACK = 0.05          # LAME padding can add a frame (24-26 ms)
+ENV_SR, ENV_STEP = 8000, 0.03   # the analysis cache's envelope: draai/analysis.py
+ALIGN_SEARCH = 33               # +-1 s of 30 ms frames
+ALIGN_MIN_R = 0.8
+
+
+def cbr_argv(ffmpeg, src, dst):
+    """320 kbps CBR with an Info header; tags, cover art and source link kept."""
+    return [ffmpeg, "-v", "error", "-y", "-i", src,
+            "-map", "0:a", "-map", "0:v?",
+            "-c:a", "libmp3lame", "-b:a", "320k", "-c:v", "copy",
+            "-map_metadata", "0", "-id3v2_version", "3", "-write_xing", "1", dst]
+
+
+def _pearson(x, y):
+    n = len(x)
+    mx, my = sum(x) / n, sum(y) / n
+    num = sxx = syy = 0.0
+    for a, b in zip(x, y):
+        da, db = a - mx, b - my
+        num += da * db
+        sxx += da * da
+        syy += db * db
+    return num / (sxx * syy) ** 0.5 if sxx and syy else 0.0
+
+
+def alignment_offset(ffmpeg, path, cache_amp, t, step=ENV_STEP):
+    """Frames between where `path`'s audio at t really sits in the cached
+    envelope and where it should (0 = aligned); None if nothing matches."""
+    import array
+    r = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-ss", "%.3f" % t,
+                        "-t", "20", "-vn", "-ac", "1", "-ar", str(ENV_SR),
+                        "-f", "s16le", "-"], capture_output=True)
+    a = array.array("h")
+    a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    win = int(ENV_SR * step)
+    env = [max(max(a[i:i + win]), -min(a[i:i + win]), 1)
+           for i in range(0, len(a) - win + 1, win)]
+    if len(env) < 100:
+        return None
+    k0 = int(round(t / step))
+    best_r, best_k = -2.0, None
+    for k in range(max(0, k0 - ALIGN_SEARCH), k0 + ALIGN_SEARCH + 1):
+        seg = cache_amp[k:k + len(env)]
+        if len(seg) < len(env):
+            break
+        rr = _pearson(seg, env)
+        if rr > best_r:
+            best_r, best_k = rr, k
+    return best_k - k0 if best_k is not None and best_r >= ALIGN_MIN_R else None
+
+
+def verify(src, dst, ffmpeg=None, cache_amp=None):
+    """Problems with the converted file, as sentences; [] means safe to use."""
+    problems = []
+    if header_kind(dst) != "info":
+        problems.append("The converted file isn\u2019t constant bitrate.")
+    d_src, d_dst = duration_seconds(src), duration_seconds(dst)
+    if abs(d_dst - d_src) > DURATION_SLACK:
+        problems.append("The converted file\u2019s length changed (%.2f s \u2192 %.2f s)."
+                        % (d_src, d_dst))
+    t_src, t_dst = read_tags(src), read_tags(dst)
+    lost = [TAG_WORDS[k] for k in TAG_KEYS if t_src.get(k) != t_dst.get(k)]
+    if lost:
+        problems.append("The converted file lost or changed its %s." % ", ".join(lost))
+    if ffmpeg and cache_amp and not problems:
+        for frac in (0.2, 0.5, 0.8):
+            off = alignment_offset(ffmpeg, dst, cache_amp, d_src * frac)
+            if off != 0:
+                problems.append("The converted audio doesn\u2019t line up with the "
+                                "waveform at %d:%02d." % divmod(int(d_src * frac), 60))
+                break
+    return problems

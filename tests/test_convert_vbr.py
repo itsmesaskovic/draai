@@ -16,6 +16,7 @@ import struct
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 import urllib.parse
@@ -242,6 +243,68 @@ class InPlace(Tmp):
         self.assertIn("restored", str(cm.exception))
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b"OLD" * 1000)
+
+
+def pcm_for_envelope(env, win=240):
+    """int16 PCM whose max-abs envelope per `win` samples is exactly env."""
+    out = bytearray()
+    for v in env:
+        out += struct.pack("<h", v) + b"\0\0" * (win - 1)
+    return bytes(out)
+
+
+class EncodeAndVerify(Tmp):
+    def test_cbr_argv_is_320k_cbr_with_tags_and_cover(self):
+        argv = cvs.cbr_argv("/bin/ffmpeg", "in.mp3", "out.mp3")
+        self.assertEqual(argv[0], "/bin/ffmpeg")
+        self.assertEqual(argv[-1], "out.mp3")
+        for pair in (["-i", "in.mp3"], ["-b:a", "320k"], ["-c:a", "libmp3lame"],
+                     ["-map", "0:v?"], ["-c:v", "copy"], ["-map_metadata", "0"],
+                     ["-write_xing", "1"]):
+            self.assertTrue(any(argv[i:i + 2] == pair for i in range(len(argv))), pair)
+
+    def _src_dst(self, dst_tag=b"Info", dst_frames=1000):
+        src = make_mp3(self.p("src.mp3"), [128, 192] * 500)
+        dst = make_mp3(self.p("dst.mp3"), [320] * dst_frames, tag=dst_tag)
+        return src, dst
+
+    def test_verify_passes_matching_info_file(self):
+        self.assertEqual(cvs.verify(*self._src_dst()), [])
+
+    def test_verify_flags_missing_info_header(self):
+        problems = cvs.verify(*self._src_dst(dst_tag=b"Xing"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("constant bitrate", problems[0])
+
+    def test_verify_flags_duration_change(self):
+        problems = cvs.verify(*self._src_dst(dst_frames=900))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("length", problems[0])
+
+    def test_verify_flags_lost_tags(self):
+        src, dst = self._src_dst()
+        tags = {src: {"title": "Set", "source_url": "https://example.com/v"},
+                dst: {"title": "Set"}}
+        with unittest.mock.patch.object(cvs, "read_tags", lambda p, *a: tags[p]):
+            problems = cvs.verify(src, dst)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("source link", problems[0])
+
+    def test_alignment_offset_finds_zero(self):
+        amp = [1 + (i * 7919) % 997 for i in range(5000)]       # deterministic, non-periodic
+        k0 = round(60 / 0.03)
+        for shift in (0, 3):
+            pcm = pcm_for_envelope(amp[k0 + shift:k0 + shift + 666])
+            fake = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
+            with unittest.mock.patch.object(cvs.subprocess, "run", fake):
+                self.assertEqual(cvs.alignment_offset("ffmpeg", "x.mp3", amp, 60), shift)
+
+    def test_alignment_offset_none_when_nothing_matches(self):
+        amp = [1 + (i * 7919) % 997 for i in range(5000)]
+        pcm = pcm_for_envelope([1000 if i % 2 else 1 for i in range(666)])
+        fake = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
+        with unittest.mock.patch.object(cvs.subprocess, "run", fake):
+            self.assertIsNone(cvs.alignment_offset("ffmpeg", "x.mp3", amp, 60))
 
 
 if __name__ == "__main__":
