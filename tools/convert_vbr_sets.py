@@ -32,7 +32,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from draai.library import read_tags          # noqa: E402  (after the sys.path line)
+from draai.analysis import ANALYSIS_DIR, ANALYSIS_VERSION   # noqa: E402  (after sys.path)
+from draai.constants import CONFIG_PATH, RESUME_MIN_TRACK   # noqa: E402
+from draai.library import read_tags                         # noqa: E402
+from draai.media import find_tool                           # noqa: E402
 
 KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 SAMPLE_RATES = (44100, 48000, 32000)
@@ -304,7 +307,8 @@ def cbr_argv(ffmpeg, src, dst):
     return [ffmpeg, "-v", "error", "-y", "-i", src,
             "-map", "0:a", "-map", "0:v?",
             "-c:a", "libmp3lame", "-b:a", "320k", "-c:v", "copy",
-            "-map_metadata", "0", "-id3v2_version", "3", "-write_xing", "1", dst]
+            "-map_metadata", "0", "-id3v2_version", "3", "-write_xing", "1",
+            "-f", "mp3", dst]                   # dst isn't named .mp3 (see main)
 
 
 def _pearson(x, y):
@@ -368,3 +372,128 @@ def verify(src, dst, ffmpeg=None, cache_amp=None):
                                 "waveform at %d:%02d." % divmod(int(d_src * frac), 60))
                 break
     return problems
+
+
+# ----------------------------------------------------------------------------
+# command line
+# ----------------------------------------------------------------------------
+
+DEFAULT_BACKUP = os.path.expanduser("~/DRAAI-VBR-originals")
+CBR_BYTES_PER_SEC = 320000 // 8
+TMP_SUFFIX = ".cbr-tmp"      # not ".mp3": a library rescan mustn't pick it up
+
+
+def _clock(seconds):
+    s = int(round(seconds))
+    return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 \
+        else "%d:%02d" % (s // 60, s % 60)
+
+
+def _library_folders():
+    try:
+        with open(CONFIG_PATH) as f:
+            folders = json.load(f).get("folders") or []
+    except (OSError, ValueError):
+        folders = []
+    return [f for f in folders if os.path.isdir(f)] or [os.path.expanduser("~/Music")]
+
+
+def _cache_amp(path):
+    try:
+        with open(os.path.join(ANALYSIS_DIR, track_id(path) + ".json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data.get("amp") if data.get("v") == ANALYSIS_VERSION else None
+
+
+def _convert_one(ffmpeg, c, backup_root):
+    """None when converted, else the reason (a sentence)."""
+    tmp = c.path + TMP_SUFFIX
+    try:
+        r = subprocess.run(cbr_argv(ffmpeg, c.path, tmp), capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.isfile(tmp):
+            lines = [l for l in (r.stderr or "").strip().splitlines() if l.strip()]
+            return "ffmpeg couldn\u2019t convert it" + (": " + lines[-1] if lines else ".")
+        problems = verify(c.path, tmp, ffmpeg, _cache_amp(c.path))
+        if problems:
+            return " ".join(problems)
+        replace_in_place(c.path, tmp, c.folder, backup_root)
+        return None
+    except RuntimeError as e:
+        return str(e)
+    except OSError as e:
+        return "It couldn\u2019t be converted (%s)." % (e.strerror or e)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Convert long VBR mp3 sets in your DRAAI library to 320 kbps "
+                    "CBR, so seeking lands where the clock says.")
+    ap.add_argument("--apply", action="store_true", help="convert (default: only list)")
+    ap.add_argument("--backup", default=DEFAULT_BACKUP,
+                    help="where the originals go (default: %(default)s)")
+    ap.add_argument("--min-minutes", type=float, default=RESUME_MIN_TRACK / 60,
+                    help="only sets at least this long (default: %(default)g)")
+    args = ap.parse_args(argv)
+
+    folders = _library_folders()
+    found = find_candidates(folders, args.min_minutes * 60)
+    if not found:
+        print("No VBR sets of %g minutes or longer in %s. Nothing to do."
+              % (args.min_minutes, ", ".join(folders)))
+        return 0
+
+    if not args.apply:
+        now = sum(c.size for c in found)
+        after = sum(c.seconds * CBR_BYTES_PER_SEC for c in found)
+        for c in found:
+            print("  %8s  %6.0f MB \u2192 %4.0f MB  %s" % (
+                _clock(c.seconds), c.size / 1e6, c.seconds * CBR_BYTES_PER_SEC / 1e6,
+                os.path.relpath(c.path, c.folder)))
+        print("\n%d VBR sets, %.1f GB now, about %.1f GB as 320 kbps CBR."
+              % (len(found), now / 1e9, after / 1e9))
+        print("Run again with --apply to convert them. The originals will be copied "
+              "to %s first." % args.backup)
+        return 0
+
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        print("Converting needs ffmpeg. In Terminal run:  brew install ffmpeg")
+        return 1
+
+    converted, skipped, failed = [], [], []
+    for n, c in enumerate(found, 1):
+        name = os.path.relpath(c.path, c.folder)
+        print("[%d/%d] %s \u2026 " % (n, len(found), name), end="", flush=True)
+        if track_id(c.path) in busy_track_ids():
+            skipped.append((name, "it is playing in DRAAI right now"))
+            print("skipped (playing in DRAAI right now)", flush=True)
+            continue
+        reason = _convert_one(ffmpeg, c, args.backup)
+        if reason:
+            failed.append((name, reason))
+            print("not converted: " + reason, flush=True)
+        else:
+            converted.append(name)
+            print("done", flush=True)
+
+    print("\nConverted %d, skipped %d, not converted %d."
+          % (len(converted), len(skipped), len(failed)))
+    for name, why in skipped:
+        print("  skipped: %s (%s)" % (name, why))
+    for name, why in failed:
+        print("  not converted: %s \u2014 %s" % (name, why))
+    if converted:
+        print("Originals are in %s. Delete that folder once you\u2019re happy." % args.backup)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

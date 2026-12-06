@@ -190,6 +190,14 @@ the "no site-specific downloader code" rule.
   and land 5-15 s away from the time they report in an hour-long set, so the
   waveform and beat grid drift from the audio after a seek. CBR seeks land
   within a frame. Files are about 30% bigger (2.4 MB/min).
+  Sets imported before this change are VBR. `tools/convert_vbr_sets.py`
+  (stdlib + the user's ffmpeg) lists them (dry run by default) and, with
+  `--apply`, converts each one of 10 min or more in place. It checks the
+  result first (Info header, length, tags incl. cover and source link, no
+  shift against the analysis cache) and copies the original to
+  `~/DRAAI-VBR-originals/`. Because the same file is rewritten, the track id,
+  analysis cache, resume position and "added" date all stay. It skips
+  any set a running engine is playing, and deletes nothing.
   Output always goes to `<first configured library folder>/Imported/`
   (`draai/importer.py:45-48`; falls back to `~/Music/Imported` if no
   folders are configured), created with `os.makedirs(..., exist_ok=True)`.

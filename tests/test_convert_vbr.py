@@ -6,9 +6,11 @@ Run from the repository root:   python3 tests/test_convert_vbr.py
 No ffmpeg, no network, no speakers: mp3 files are hand-built from frame
 headers, and ffmpeg/engine calls are faked.
 """
+import contextlib
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -260,7 +262,7 @@ class EncodeAndVerify(Tmp):
         self.assertEqual(argv[-1], "out.mp3")
         for pair in (["-i", "in.mp3"], ["-b:a", "320k"], ["-c:a", "libmp3lame"],
                      ["-map", "0:v?"], ["-c:v", "copy"], ["-map_metadata", "0"],
-                     ["-write_xing", "1"]):
+                     ["-write_xing", "1"], ["-f", "mp3"]):
             self.assertTrue(any(argv[i:i + 2] == pair for i in range(len(argv))), pair)
 
     def _src_dst(self, dst_tag=b"Info", dst_frames=1000):
@@ -305,6 +307,92 @@ class EncodeAndVerify(Tmp):
         fake = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
         with unittest.mock.patch.object(cvs.subprocess, "run", fake):
             self.assertIsNone(cvs.alignment_offset("ffmpeg", "x.mp3", amp, 60))
+
+
+class Cli(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.lib = os.path.dirname(self.p("lib", "x"))
+        self.one = make_mp3(self.p("lib", "One set.mp3"), [128, 192] * 300)       # 14.4 s
+        self.two = make_mp3(self.p("lib", "Sub", "Two set.mp3"), [128, 256] * 300)
+        cfg = self.p("config.json")
+        with open(cfg, "w") as f:
+            json.dump({"folders": [self.lib]}, f)
+        self.backup = os.path.join(self.tmp, "backup")
+        self.patches = [unittest.mock.patch.object(cvs, "CONFIG_PATH", cfg),
+                        unittest.mock.patch.object(cvs, "ANALYSIS_DIR", os.path.join(self.tmp, "analysis"))]
+        for pt in self.patches:
+            pt.start()
+
+    def tearDown(self):
+        for pt in self.patches:
+            pt.stop()
+        super().tearDown()
+
+    def run_main(self, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = cvs.main(["--min-minutes", "0.1", "--backup", self.backup] + list(args))
+        return code, buf.getvalue()
+
+    def snapshot(self):
+        out = {}
+        for p in (self.one, self.two):
+            with open(p, "rb") as f:
+                out[p] = f.read()
+        return out
+
+    def test_dry_run_changes_nothing(self):
+        before = self.snapshot()
+        with unittest.mock.patch.object(cvs, "busy_track_ids", lambda *a, **k: self.fail("dry run asked the engine")):
+            code, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("One set.mp3", out)
+        self.assertIn("Two set.mp3", out)
+        self.assertIn("--apply", out)
+        self.assertFalse(os.path.exists(self.backup))
+
+    def test_apply_skips_busy_and_reports(self):
+        def fake_encode(argv, **kw):
+            if "-write_xing" in argv:              # the encode: an Info file, same frame count
+                make_mp3(argv[-1], [320] * cvs.frame_stats(argv[argv.index("-i") + 1]).frames,
+                         tag=b"Info")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        before = self.snapshot()
+        with unittest.mock.patch.object(cvs, "find_tool", lambda n: "/usr/bin/ffmpeg"), \
+                unittest.mock.patch.object(cvs, "busy_track_ids", lambda *a, **k: {cvs.track_id(self.one)}), \
+                unittest.mock.patch.object(cvs.subprocess, "run", fake_encode):
+            code, out = self.run_main("--apply")
+        self.assertEqual(code, 0, out)
+        with open(self.one, "rb") as f:
+            self.assertEqual(f.read(), before[self.one])            # playing: untouched
+        self.assertIn("skipped", out)
+        self.assertEqual(cvs.header_kind(self.two), "info")          # converted in place
+        with open(os.path.join(self.backup, "Sub", "Two set.mp3"), "rb") as f:
+            self.assertEqual(f.read(), before[self.two])
+        leftovers = [n for _r, _d, ns in os.walk(self.tmp) for n in ns if "cbr-tmp" in n]
+        self.assertEqual(leftovers, [])
+
+    def test_apply_reports_a_failed_encode_and_keeps_the_original(self):
+        before = self.snapshot()
+        fail = lambda argv, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="Encoder exploded\n")
+        with unittest.mock.patch.object(cvs, "find_tool", lambda n: "/usr/bin/ffmpeg"), \
+                unittest.mock.patch.object(cvs, "busy_track_ids", lambda *a, **k: set()), \
+                unittest.mock.patch.object(cvs.subprocess, "run", fail):
+            code, out = self.run_main("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("Encoder exploded", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_apply_without_ffmpeg_is_a_sentence(self):
+        with unittest.mock.patch.object(cvs, "find_tool", lambda n: None):
+            code, out = self.run_main("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("ffmpeg", out)
+        self.assertNotIn("Traceback", out)
 
 
 if __name__ == "__main__":
