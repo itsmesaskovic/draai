@@ -18,10 +18,13 @@ Stdlib only; uses your own ffmpeg.
 """
 import collections
 import hashlib
+import json
 import mmap
 import os
 import struct
 import sys
+import urllib.parse
+import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 if ROOT not in sys.path:
@@ -188,3 +191,36 @@ def find_candidates(folders, min_seconds=600):
                 except (OSError, ValueError):
                     continue
     return sorted(out, key=lambda c: c.path)
+
+
+# ----------------------------------------------------------------------------
+# a running DRAAI engine: never rewrite a set it is streaming right now
+# ----------------------------------------------------------------------------
+
+ENGINE_PORTS = range(8765, 8785)        # PREFERRED_PORT and its +19 fallbacks
+
+
+def _get_json(url, timeout):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)
+
+
+def busy_track_ids(ports=ENGINE_PORTS, timeout=1.0):
+    """Track ids a DRAAI engine on this Mac is playing or has paused.
+    Read-only: asks /api/state and /api/status, starts nothing."""
+    busy = set()
+    for port in ports:
+        base = "http://127.0.0.1:%d" % port
+        try:
+            speakers = _get_json(base + "/api/state", timeout).get("speakers") or []
+        except Exception:
+            continue                            # no engine on this port
+        for spk in speakers:
+            try:
+                st = _get_json("%s/api/status?speaker=%s" % (
+                    base, urllib.parse.quote(spk.get("uuid", ""))), timeout)
+            except Exception:
+                continue
+            if st.get("track_id") and st.get("state") != "STOPPED":
+                busy.add(st["track_id"])
+    return busy

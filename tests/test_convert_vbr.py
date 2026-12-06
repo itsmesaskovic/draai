@@ -7,13 +7,17 @@ No ffmpeg, no network, no speakers: mp3 files are hand-built from frame
 headers, and ffmpeg/engine calls are faked.
 """
 import hashlib
+import http.server
 import importlib.util
+import json
 import os
 import shutil
 import struct
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -122,6 +126,43 @@ class HeadersAndCandidates(Tmp):
     def test_track_id_matches_library_for_unicode_path(self):
         path = self.p("𝗟𝗮𝗱𝘆 𝗧𝗲𝘀𝘀 🔥.mp3")
         self.assertEqual(cvs.track_id(path), library_id(path))
+
+
+class FakeEngine(http.server.BaseHTTPRequestHandler):
+    """Answers the two read-only engine endpoints the tool asks."""
+    STATUS = {"A": {"state": "PLAYING", "track_id": "abc"},
+              "B": {"state": "STOPPED", "track_id": "def"}}
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/api/state":
+            body = {"speakers": [{"uuid": "A"}, {"uuid": "B"}]}
+        elif u.path == "/api/status":
+            body = self.STATUS[urllib.parse.parse_qs(u.query)["speaker"][0]]
+        else:
+            self.send_response(404); self.end_headers(); return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class EngineCheck(unittest.TestCase):
+    def test_busy_track_ids_from_engine(self):
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeEngine)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(cvs.busy_track_ids(ports=[port]), {"abc"})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(cvs.busy_track_ids(ports=[port], timeout=0.5), set())   # nothing there now
 
 
 if __name__ == "__main__":
