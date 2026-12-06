@@ -32,7 +32,6 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from draai.analysis import ANALYSIS_DIR, ANALYSIS_VERSION   # noqa: E402  (after sys.path)
 from draai.constants import CONFIG_PATH, RESUME_MIN_TRACK   # noqa: E402
 from draai.library import _scan_root, _tags_mp3             # noqa: E402
 from draai.media import find_tool                           # noqa: E402
@@ -396,7 +395,7 @@ TAG_WORDS = {"title": "title", "artist": "artist", "album": "album",
 DURATION_SLACK = 0.05          # LAME padding can add a frame (24-26 ms)
 ENV_SR, ENV_STEP = 8000, 0.03   # the analysis cache's envelope: draai/analysis.py
 ALIGN_SEARCH = 33               # +-1 s of 30 ms frames
-ALIGN_MIN_R = 0.8
+ALIGN_MIN_R = 0.9             # same audio: real matches score ~1.0
 
 
 def cbr_argv(ffmpeg, src, dst):
@@ -420,32 +419,41 @@ def _pearson(x, y):
     return num / (sxx * syy) ** 0.5 if sxx and syy else 0.0
 
 
-def alignment_offset(ffmpeg, path, cache_amp, t, step=ENV_STEP):
-    """Frames between where `path`'s audio at t really sits in the cached
-    envelope and where it should (0 = aligned); None if nothing matches."""
+def _envelope(ffmpeg, path, start, seconds, step=ENV_STEP):
+    """Max-abs envelope of an exact decode (-ss after -i) from start."""
     import array
-    r = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-ss", "%.3f" % t,
-                        "-t", "20", "-vn", "-ac", "1", "-ar", str(ENV_SR),
+    r = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-ss", "%.3f" % max(0.0, start),
+                        "-t", "%.3f" % seconds, "-vn", "-ac", "1", "-ar", str(ENV_SR),
                         "-f", "s16le", "-"], capture_output=True)
     a = array.array("h")
     a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
     if sys.byteorder == "big":
         a.byteswap()
     win = int(ENV_SR * step)
-    env = [max(max(a[i:i + win]), -min(a[i:i + win]), 1)
-           for i in range(0, len(a) - win + 1, win)]
+    return [max(max(a[i:i + win]), -min(a[i:i + win]), 1)
+            for i in range(0, len(a) - win + 1, win)]
+
+
+def alignment_offset(ffmpeg, dst, src, t, step=ENV_STEP):
+    """Frames by which the converted file's audio at t is shifted against the
+    original's (0 = aligned; None if nothing matches). The original, not the
+    analysis cache, is the reference: the cache is a full decode of the
+    original, so lining up with it is the same thing, and the same audio
+    correlates strongly even where the cached envelope alone is ambiguous."""
+    t = max(t, ALIGN_SEARCH * step)
+    ref = _envelope(ffmpeg, src, t - ALIGN_SEARCH * step, 20 + 2 * ALIGN_SEARCH * step, step)
+    env = _envelope(ffmpeg, dst, t, 20, step)
     if len(env) < 100:
         return None
-    k0 = int(round(t / step))
-    best_r, best_k = -2.0, None
-    for k in range(max(0, k0 - ALIGN_SEARCH), k0 + ALIGN_SEARCH + 1):
-        seg = cache_amp[k:k + len(env)]
+    best_r, best_d = -2.0, None
+    for d in range(-ALIGN_SEARCH, ALIGN_SEARCH + 1):
+        seg = ref[ALIGN_SEARCH + d:ALIGN_SEARCH + d + len(env)]
         if len(seg) < len(env):
-            break
+            continue
         rr = _pearson(seg, env)
         if rr > best_r:
-            best_r, best_k = rr, k
-    return best_k - k0 if best_k is not None and best_r >= ALIGN_MIN_R else None
+            best_r, best_d = rr, d
+    return best_d if best_r >= ALIGN_MIN_R else None
 
 
 def _tags(path):
@@ -457,7 +465,7 @@ def _tags(path):
         return {}
 
 
-def verify(src, dst, ffmpeg=None, cache_amp=None):
+def verify(src, dst, ffmpeg=None):
     """Problems with the converted file, as sentences; [] means safe to use."""
     problems = []
     if header_kind(dst) != "info":
@@ -470,9 +478,9 @@ def verify(src, dst, ffmpeg=None, cache_amp=None):
     lost = [TAG_WORDS[k] for k in TAG_KEYS if t_src.get(k) != t_dst.get(k)]
     if lost:
         problems.append("The converted file lost or changed its %s." % ", ".join(lost))
-    if ffmpeg and cache_amp and not problems:
+    if ffmpeg and not problems:
         for frac in (0.2, 0.5, 0.8):
-            off = alignment_offset(ffmpeg, dst, cache_amp, d_src * frac)
+            off = alignment_offset(ffmpeg, dst, src, d_src * frac)
             if off != 0:
                 problems.append("The converted audio doesn\u2019t line up with the "
                                 "waveform at %d:%02d." % divmod(int(d_src * frac), 60))
@@ -504,15 +512,6 @@ def _library_folders():
     return [f for f in folders if os.path.isdir(f)] or [os.path.expanduser("~/Music")]
 
 
-def _cache_amp(path):
-    try:
-        with open(os.path.join(ANALYSIS_DIR, track_id(path) + ".json")) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return data.get("amp") if data.get("v") == ANALYSIS_VERSION else None
-
-
 def _busy_reason(c):
     """None when DRAAI isn't playing this set, else why it's skipped."""
     try:
@@ -534,7 +533,7 @@ def _convert_one(ffmpeg, c, backup_root):
         if r.returncode != 0 or not os.path.isfile(tmp):
             lines = [l for l in (r.stderr or "").strip().splitlines() if l.strip()]
             return "failed", "ffmpeg couldn\u2019t convert it" + (": " + lines[-1] if lines else ".")
-        problems = verify(c.path, tmp, ffmpeg, _cache_amp(c.path))
+        problems = verify(c.path, tmp, ffmpeg)
         if problems:
             return "failed", " ".join(problems)
         why = _busy_reason(c)               # encoding can take minutes: ask again

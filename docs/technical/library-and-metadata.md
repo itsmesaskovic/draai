@@ -194,7 +194,7 @@ the "no site-specific downloader code" rule.
   (stdlib + the user's ffmpeg) lists them (dry run by default) and, with
   `--apply`, converts each one of 10 min or more in place. It checks the
   result first (Info header, length, tags incl. cover and source link, no
-  shift against the analysis cache) and copies the original to
+  shift against an exact decode of the original) and copies the original to
   `~/DRAAI-VBR-originals/`. Because the same file is rewritten, the track id,
   analysis cache, resume position and "added" date all stay. It skips
   any set a running engine is playing, and deletes nothing.

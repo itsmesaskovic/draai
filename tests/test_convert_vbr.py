@@ -423,21 +423,37 @@ class EncodeAndVerify(Tmp):
         lost = make_mp3(self.p("Lost.mp3" + cvs.TMP_SUFFIX), [320] * 1000, tag=b"Info", title="Set")
         self.assertIn("source link", " ".join(cvs.verify(src, lost)))
 
-    def test_alignment_offset_finds_zero(self):
+    def _fake_decode(self, src_env, dst_env):
+        def run(argv, **kw):
+            env = src_env if argv[argv.index("-i") + 1] == "src.mp3" else dst_env
+            return types.SimpleNamespace(returncode=0, stdout=pcm_for_envelope(env), stderr=b"")
+        return run
+
+    def test_alignment_offset_against_the_original(self):
         amp = [1 + (i * 7919) % 997 for i in range(5000)]       # deterministic, non-periodic
-        k0 = round(60 / 0.03)
-        for shift in (0, 3):
-            pcm = pcm_for_envelope(amp[k0 + shift:k0 + shift + 666])
-            fake = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
-            with unittest.mock.patch.object(cvs.subprocess, "run", fake):
-                self.assertEqual(cvs.alignment_offset("ffmpeg", "x.mp3", amp, 60), shift)
+        k0, w = round(60 / 0.03), cvs.ALIGN_SEARCH
+        for shift in (0, 3, -5):
+            run = self._fake_decode(amp[k0 - w:k0 - w + 666 + 2 * w], amp[k0 + shift:k0 + shift + 666])
+            with unittest.mock.patch.object(cvs.subprocess, "run", run):
+                self.assertEqual(cvs.alignment_offset("ffmpeg", "dst.mp3", "src.mp3", 60), shift)
+
+    def test_alignment_holds_in_a_low_contrast_passage(self):
+        """A compressed, wall-of-sound passage correlates weakly with the
+        cached envelope even for the untouched original (seen: r=0.75 in a
+        real set). Against the original's own decode it is the same audio."""
+        flat = [20000 + (i * i * 31 + i * 7) % 101 for i in range(5000)]   # nearly constant loudness
+        k0, w = round(60 / 0.03), cvs.ALIGN_SEARCH
+        run = self._fake_decode(flat[k0 - w:k0 - w + 666 + 2 * w], flat[k0:k0 + 666])
+        with unittest.mock.patch.object(cvs.subprocess, "run", run):
+            self.assertEqual(cvs.alignment_offset("ffmpeg", "dst.mp3", "src.mp3", 60), 0)
 
     def test_alignment_offset_none_when_nothing_matches(self):
         amp = [1 + (i * 7919) % 997 for i in range(5000)]
-        pcm = pcm_for_envelope([1000 if i % 2 else 1 for i in range(666)])
-        fake = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
-        with unittest.mock.patch.object(cvs.subprocess, "run", fake):
-            self.assertIsNone(cvs.alignment_offset("ffmpeg", "x.mp3", amp, 60))
+        k0, w = round(60 / 0.03), cvs.ALIGN_SEARCH
+        run = self._fake_decode(amp[k0 - w:k0 - w + 666 + 2 * w],
+                                [1000 if i % 2 else 1 for i in range(666)])
+        with unittest.mock.patch.object(cvs.subprocess, "run", run):
+            self.assertIsNone(cvs.alignment_offset("ffmpeg", "dst.mp3", "src.mp3", 60))
 
 
 class Cli(Tmp):
@@ -451,8 +467,7 @@ class Cli(Tmp):
         with open(cfg, "w") as f:
             json.dump({"folders": [self.lib]}, f)
         self.backup = os.path.join(self.tmp, "backup")
-        self.patches = [unittest.mock.patch.object(cvs, "CONFIG_PATH", cfg),
-                        unittest.mock.patch.object(cvs, "ANALYSIS_DIR", os.path.join(self.tmp, "analysis"))]
+        self.patches = [unittest.mock.patch.object(cvs, "CONFIG_PATH", cfg)]
         for pt in self.patches:
             pt.start()
 
@@ -485,11 +500,17 @@ class Cli(Tmp):
         self.assertIn("--apply", out)
         self.assertFalse(os.path.exists(self.backup))
 
+    AUDIO = [1 + (i * 7919) % 997 for i in range(2000)]    # the "music" in every file
+
     def fake_encode(self, argv, **kw):
         if "-write_xing" in argv:                  # the encode: an Info file, same frames + tags
             make_mp3(argv[-1], [320] * cvs.frame_stats(argv[argv.index("-i") + 1]).frames,
                      tag=b"Info", **self.tags)
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        k = round(float(argv[argv.index("-ss") + 1]) / 0.03)     # an exact decode from -ss
+        n = round(float(argv[argv.index("-t") + 1]) / 0.03)
+        return types.SimpleNamespace(returncode=0, stdout=pcm_for_envelope(self.AUDIO[k:k + n]),
+                                     stderr=b"")
 
     def test_apply_rechecks_busy_right_before_writing(self):
         before = self.snapshot()
