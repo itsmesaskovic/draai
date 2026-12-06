@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -163,6 +164,84 @@ class EngineCheck(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
         self.assertEqual(cvs.busy_track_ids(ports=[port], timeout=0.5), set())   # nothing there now
+
+
+class InPlace(Tmp):
+    def _pair(self, name="Set.mp3", sub=""):
+        folder = os.path.dirname(self.p("lib", "x"))
+        path = self.p("lib", sub, name) if sub else self.p("lib", name)
+        with open(path, "wb") as f:
+            f.write(b"OLD" * 1000)
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+        new = self.p("tmp", "new.mp3")
+        with open(new, "wb") as f:
+            f.write(b"NEW" * 1500)
+        return folder, path, new, os.path.join(self.tmp, "backup")
+
+    def test_replace_keeps_inode_and_mtime(self):
+        folder, path, new, backup_root = self._pair()
+        ino = os.stat(path).st_ino
+        backup = cvs.replace_in_place(path, new, folder, backup_root)
+        st = os.stat(path)
+        self.assertEqual(st.st_ino, ino)
+        self.assertAlmostEqual(st.st_mtime, 1_600_000_000, delta=1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"NEW" * 1500)
+        with open(backup, "rb") as f:
+            self.assertEqual(f.read(), b"OLD" * 1000)
+
+    def test_backup_keeps_relative_path_with_unicode(self):
+        folder, path, new, backup_root = self._pair("𝗧𝗲𝘀𝘀 🔥.mp3", sub="Sub")
+        backup = cvs.replace_in_place(path, new, folder, backup_root)
+        self.assertEqual(backup, os.path.join(backup_root, "Sub", "𝗧𝗲𝘀𝘀 🔥.mp3"))
+        self.assertEqual(cvs.backup_path(path, folder, backup_root), backup)
+        self.assertTrue(os.path.isfile(backup))
+
+    def test_existing_backup_is_never_overwritten(self):
+        folder, path, new, backup_root = self._pair()
+        backup = cvs.backup_path(path, folder, backup_root)
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        with open(backup, "wb") as f:
+            f.write(b"EARLIER")
+        with self.assertRaises(RuntimeError):
+            cvs.replace_in_place(path, new, folder, backup_root)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"OLD" * 1000)
+        with open(backup, "rb") as f:
+            self.assertEqual(f.read(), b"EARLIER")
+
+    def test_replace_fails_cleanly_when_backup_fails(self):
+        folder, path, new, backup_root = self._pair()
+
+        def full_disk(*a, **kw):
+            raise OSError(28, "No space left on device")
+
+        with unittest.mock.patch.object(cvs.shutil, "copy2", full_disk):
+            with self.assertRaises(RuntimeError) as cm:
+                cvs.replace_in_place(path, new, folder, backup_root)
+        self.assertNotIn("Traceback", str(cm.exception))
+        self.assertIn("backup", str(cm.exception).lower())
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"OLD" * 1000)
+
+    def test_original_restored_when_writing_fails(self):
+        folder, path, new, backup_root = self._pair()
+        real = cvs._copy_into
+        calls = []
+
+        def flaky(src, handle):
+            calls.append(src)
+            if len(calls) == 1:             # writing the new content: disk full halfway
+                handle.write(b"HALF")
+                raise OSError(28, "No space left on device")
+            return real(src, handle)
+
+        with unittest.mock.patch.object(cvs, "_copy_into", flaky):
+            with self.assertRaises(RuntimeError) as cm:
+                cvs.replace_in_place(path, new, folder, backup_root)
+        self.assertIn("restored", str(cm.exception))
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"OLD" * 1000)
 
 
 if __name__ == "__main__":

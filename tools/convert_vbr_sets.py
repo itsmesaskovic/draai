@@ -21,6 +21,7 @@ import hashlib
 import json
 import mmap
 import os
+import shutil
 import struct
 import sys
 import urllib.parse
@@ -224,3 +225,59 @@ def busy_track_ids(ports=ENGINE_PORTS, timeout=1.0):
             if st.get("track_id") and st.get("state") != "STOPPED":
                 busy.add(st["track_id"])
     return busy
+
+
+# ----------------------------------------------------------------------------
+# writing the converted set over the original, keeping the original safe
+# ----------------------------------------------------------------------------
+
+def backup_path(path, folder, backup_root):
+    """Where the original goes: same place relative to its library folder."""
+    return os.path.join(backup_root, os.path.relpath(path, folder))
+
+
+def _copy_into(src, dst_handle):
+    with open(src, "rb") as s:
+        while True:
+            chunk = s.read(1 << 20)
+            if not chunk:
+                break
+            dst_handle.write(chunk)
+    dst_handle.truncate()
+
+
+def replace_in_place(path, new_path, folder, backup_root):
+    """Copy the original to the backup folder, then write new_path's bytes
+    INTO the existing file. Same inode, so its birth time (DRAAI's "added"
+    date) stays; mtime is put back too. Returns the backup's path."""
+    name = os.path.basename(path)
+    backup = backup_path(path, folder, backup_root)
+    if os.path.exists(backup):
+        raise RuntimeError("A backup of \u201c%s\u201d already exists in %s, so it was "
+                           "left alone." % (name, os.path.dirname(backup)))
+    st = os.stat(path)
+    try:
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        shutil.copy2(path, backup)
+    except OSError as e:
+        try:
+            os.remove(backup)               # our own half-written copy, not the original
+        except OSError:
+            pass
+        raise RuntimeError("Couldn\u2019t make a backup of \u201c%s\u201d (%s), so it was "
+                           "left alone." % (name, e.strerror or e))
+    try:
+        with open(path, "r+b") as f:
+            _copy_into(new_path, f)
+    except OSError as e:
+        try:
+            with open(path, "r+b") as f:     # put the original back
+                _copy_into(backup, f)
+            restored = "it was restored"
+        except OSError:
+            restored = "the original is safe at %s" % backup
+        raise RuntimeError("Writing the converted \u201c%s\u201d failed (%s); %s."
+                           % (name, e.strerror or e, restored))
+    finally:
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return backup
