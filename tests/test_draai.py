@@ -971,6 +971,71 @@ class DraaiTests(unittest.TestCase):
             {"type": "MEDIA_STATUS", "status": [{"playerState": "IDLE", "idleReason": "FINISHED"}]})})
         self.assertEqual(fired, [1])
 
+    def _dead_cast_session(self, ip):
+        """A registered session whose device just went away (switched off)."""
+        closed = []
+
+        class MockSock:
+            def sendall(self, b): pass
+            def recv(self, n): raise OSError(60, "Operation timed out")
+            def close(self): closed.append(1)
+
+        socks = [MockSock()]
+
+        def factory(i, p):
+            if socks:
+                return socks.pop()
+            raise OSError(64, "Host is down")
+
+        sess = sp.CastSession(ip, sock_factory=factory, autostart=False, name="Nofam HQ")
+        sess._running = True
+        sess.status.update(state="PAUSED_PLAYBACK", position="0:44:10")
+        with sp.cast_sessions_lock:
+            sp.cast_sessions[ip] = sess
+        self.addCleanup(sp.cast_sessions.pop, ip, None)
+        return sess, closed
+
+    def test_cast_switched_off_device_is_forgotten(self):
+        # The Chromecast was switched off while paused: the receive fails and so
+        # does the reconnect. The session must not linger as a zombie that still
+        # says "paused at 44:10" and writes into its dead TLS socket.
+        sess, closed = self._dead_cast_session("1.2.3.20")
+        self.assertFalse(sess._recover())
+        self.assertFalse(sess._running)
+        self.assertEqual(sess.status["state"], "STOPPED")
+        self.assertIsNone(sess._pos)
+        self.assertEqual(closed, [1])
+        self.assertNotIn("1.2.3.20", sp.cast_sessions)
+
+    def test_cast_command_into_a_dead_socket_is_a_sentence(self):
+        # What the maintainer saw: "Unexpected problem: A failure in the SSL
+        # library occurred (_ssl.c:2616)" when pressing Stop.
+        import ssl
+
+        def broken(b):
+            raise ssl.SSLError(1, "A failure in the SSL library occurred (_ssl.c:2616)")
+
+        sess, _closed = self._dead_cast_session("1.2.3.21")
+        sess.sock.sendall = broken                 # the link died after connecting
+        sess.transport = "tr-1"
+        with self.assertRaises(RuntimeError) as cm:
+            sp.cast_cmd({"ip": "1.2.3.21", "name": "Nofam HQ", "backend": "cast"}, "stop")
+        msg = str(cm.exception)
+        self.assertIn("Nofam HQ", msg)
+        self.assertIn("reachable", msg)
+        self.assertNotIn("SSL", msg)
+        self.assertEqual(sess.status["state"], "STOPPED")
+        self.assertNotIn("1.2.3.21", sp.cast_sessions)
+
+    def test_cast_device_that_is_off_is_a_sentence(self):
+        with unittest.mock.patch.object(draai.cast.socket, "create_connection",
+                                        side_effect=OSError(64, "Host is down")):
+            with self.assertRaises(RuntimeError) as cm:
+                sp.cast_session({"ip": "1.2.3.22", "port": 8009, "name": "Nofam HQ"})
+        self.assertIn("Nofam HQ", str(cm.exception))
+        self.assertIn("reachable", str(cm.exception))
+        self.assertNotIn("1.2.3.22", sp.cast_sessions)
+
     def test_cast_receiver_app_closed_forgets_transport(self):
         # The Default Media Receiver closes on its own (idle timeout, another sender).
         # A stale transportId makes the next LOAD vanish silently and the UI shows a
@@ -1138,7 +1203,7 @@ class DraaiTests(unittest.TestCase):
         try:
             with unittest.mock.patch.object(draai.cast, "_in_background", jobs.append), \
                  unittest.mock.patch.object(draai.cast, "CastSession",
-                     lambda ip, port=8009: sp.CastSession(ip, port, sock_factory=lambda i, p: MockSock(), autostart=False)):
+                     lambda ip, port=8009, **kw: sp.CastSession(ip, port, sock_factory=lambda i, p: MockSock(), autostart=False, **kw)):
                 # no session yet: answer at once, connect in the background
                 self.assertEqual(sp.cast_get_status(spk)["state"], "STOPPED")
                 self.assertEqual(len(jobs), 1)

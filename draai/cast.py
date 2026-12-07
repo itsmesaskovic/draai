@@ -229,8 +229,9 @@ _MEDIA_ID = re.compile(r"/media/([0-9a-f]{16})/")   # our media URL shape -> tra
 
 
 class CastSession:
-    def __init__(self, ip, port=8009, sock_factory=None, autostart=True):
+    def __init__(self, ip, port=8009, sock_factory=None, autostart=True, name=None):
         self.ip, self.port = ip, port
+        self.name = name or ip
         self._sock_factory = sock_factory
         self.sock = None
         self.buf = b""
@@ -262,8 +263,39 @@ class CastSession:
         self._send(NS_RECV, {"type": "GET_STATUS", "requestId": self._next_req()})
 
     def _send(self, ns, payload, dest="receiver-0"):
-        with self.send_lock:
-            self.sock.sendall(cast_frame(ns, payload, "sender-0", dest))
+        try:
+            with self.send_lock:
+                self.sock.sendall(cast_frame(ns, payload, "sender-0", dest))
+        except OSError:                 # incl. ssl.SSLError from a dead TLS link
+            self._link_lost()
+            raise RuntimeError(unreachable_sentence(self.name))
+
+    def _link_lost(self):
+        """The device is gone (switched off, left the network). Stop being a
+        session at all: a zombie kept reporting its last state ("paused at
+        44:10") and wrote into its dead TLS socket. The next status poll
+        reconnects in the background, so a device that comes back is found."""
+        self._running = False
+        self.transport = None
+        self._media_session_id = None
+        self._pos = None
+        self.status.update(state="STOPPED")
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        with cast_sessions_lock:
+            if cast_sessions.get(self.ip) is self:
+                del cast_sessions[self.ip]
+
+    def _recover(self):
+        """After a failed receive: reconnect once, or give up. True if back."""
+        try:
+            self._connect()
+            return True
+        except Exception:
+            self._link_lost()
+            return False
 
     def _next_req(self):
         self._req += 1
@@ -362,10 +394,8 @@ class CastSession:
                 if not self._running:
                     break
                 time.sleep(1)
-                try:
-                    self._connect()
-                except Exception:
-                    pass
+                if not self._recover():
+                    break
                 continue
             self._handle(m)
 
@@ -440,14 +470,28 @@ class CastSession:
             pass
 
 
+def unreachable_sentence(name):
+    return ("\u201c%s\u201d isn\u2019t reachable right now. Is it switched on and on "
+            "this network?" % name)
+
+
 def cast_session(spk):
     """Lazily create/reuse a live CastSession for a Cast device."""
     ip = spk["ip"]
     with cast_sessions_lock:
         s = cast_sessions.get(ip)
-        if s is None or not s._running:
-            s = CastSession(ip, spk.get("port", 8009))
-            cast_sessions[ip] = s
+        if s is not None and s._running:
+            return s
+    try:
+        s = CastSession(ip, spk.get("port", 8009), name=spk.get("name"))
+    except (OSError, RuntimeError):
+        raise RuntimeError(unreachable_sentence(spk.get("name") or ip))
+    with cast_sessions_lock:
+        cur = cast_sessions.get(ip)
+        if cur is not None and cur._running:      # another thread connected first
+            s.close()
+            return cur
+        cast_sessions[ip] = s
     return s
 
 
