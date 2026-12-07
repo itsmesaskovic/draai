@@ -23,6 +23,15 @@ import unittest
 import unittest.mock
 import urllib.parse
 
+# Sandbox HOME before importing draai: every path the engine derives from it
+# (config, resume positions, listening history, analysis cache) then lives in
+# a throwaway folder. A test run once wrote a deleted temp folder into the
+# maintainer's real config.json, emptying his library.
+import atexit as _atexit
+_SANDBOX_HOME = tempfile.mkdtemp(prefix="draai-test-home-")
+os.environ["HOME"] = _SANDBOX_HOME
+_atexit.register(shutil.rmtree, _SANDBOX_HOME, True)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, ROOT)

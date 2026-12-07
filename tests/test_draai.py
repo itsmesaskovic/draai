@@ -22,6 +22,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# Sandbox HOME before importing draai: every path the engine derives from it
+# (config, resume positions, listening history, analysis cache) then lives in
+# a throwaway folder. A test run once wrote a deleted temp folder into the
+# maintainer's real config.json, emptying his library.
+import atexit as _atexit
+_SANDBOX_HOME = tempfile.mkdtemp(prefix="draai-test-home-")
+os.environ["HOME"] = _SANDBOX_HOME
+_atexit.register(shutil.rmtree, _SANDBOX_HOME, True)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, ROOT)                    # so `import draai` (the package) resolves
@@ -361,6 +370,8 @@ class DraaiTests(unittest.TestCase):
         draai.local._probe_duration = lambda path: 0.0
         # config saves go to the temp dir, never the real app-support dir
         self._cfg_paths = (draai.config.CONFIG_PATH, draai.config.CONFIG_DIR)
+        self._cfg_values = (list(sp.config.get("folders") or []),
+                            list(sp.config.get("manual_ips") or []))
         draai.config.CONFIG_DIR = self.tmp
         draai.config.CONFIG_PATH = os.path.join(self.tmp, "config.json")
         sp.config["folders"] = [self.tmp]
@@ -375,6 +386,7 @@ class DraaiTests(unittest.TestCase):
         draai.local.local_shutdown()
         draai.local.players.clear()
         draai.config.CONFIG_PATH, draai.config.CONFIG_DIR = self._cfg_paths
+        sp.config["folders"], sp.config["manual_ips"] = self._cfg_values   # no temp dir left behind
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- tags -----------------------------------------------------------------
@@ -449,6 +461,23 @@ class DraaiTests(unittest.TestCase):
         self.assertEqual(self.soap.volumes["192.168.1.51"], 60)
 
     # -- resume memory -------------------------------------------------------------
+
+    def test_suite_never_touches_the_real_app_data(self):
+        # A test run once wrote a deleted temp folder into the maintainer's real
+        # config.json (library gone) and test positions over his resume
+        # positions: setUp redirected some paths, tearDown restored them, and a
+        # late save then hit the real files. Nothing DRAAI derives may point
+        # into the real home folder while the suite runs.
+        import pwd
+        real_home = pwd.getpwuid(os.getuid()).pw_dir
+        for name, path in (("CONFIG_DIR", draai.constants.CONFIG_DIR),
+                           ("config.CONFIG_PATH", draai.config.CONFIG_PATH),
+                           ("backends.POSITIONS_PATH", draai.backends.POSITIONS_PATH),
+                           ("listening", draai.listening._path[0]),
+                           ("trackinfo", draai.listening._info_path[0]),
+                           ("ANALYSIS_DIR", draai.analysis.ANALYSIS_DIR)):
+            self.assertFalse(os.path.realpath(path).startswith(real_home + os.sep),
+                             "%s points into the real home: %s" % (name, path))
 
     def test_positions(self):
         sp.CONFIG_DIR = self.tmp
