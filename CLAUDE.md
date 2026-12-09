@@ -100,7 +100,7 @@ reference; those docs are the full story.
 
 ## Testing
 
-- `python3 tests/test_draai.py` — 23 tests, no network/speakers/ffmpeg
+- `python3 tests/test_draai.py` — 135 tests, no network/speakers/ffmpeg
   needed. SoapMock implements real Sonos queue semantics. Always run
   before committing; add tests for new engine behavior.
 - UI changes: verify by serving locally with a mocked `soap_call` (see
