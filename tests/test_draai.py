@@ -1712,10 +1712,12 @@ class DraaiTests(unittest.TestCase):
         streams = video.video_streams("v" * 16)
         self.assertEqual([s["height"] for s in streams], [2160, 1080, 720])
         for s in streams:
-            self.assertEqual(set(s), {"url", "height", "fps", "vcodec", "ext"})
+            self.assertEqual(set(s), {"url", "height", "fps", "vcodec", "ext", "id", "size"})
             self.assertTrue(s["url"].startswith("https://cdn.example/"))
         self.assertEqual(streams[1], {"url": "https://cdn.example/1080", "height": 1080,
-                                      "fps": 30, "vcodec": "vp9", "ext": "webm"})
+                                      "fps": 30, "vcodec": "vp9", "ext": "webm",
+                                      "id": "n1", "size": None})
+        self.assertEqual(streams[0]["id"], "401")
         self.assertEqual(streams[2]["fps"], 0)
         self.assertEqual(calls(), ["-J --no-playlist -- https://www.youtube.com/watch?v=abc"])
 
@@ -1792,6 +1794,234 @@ class DraaiTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    # -- set video stream through the engine (bounded upstream chunks) -------------
+
+    GV = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=308&clen=%d&expire=%d"
+
+    def _gv_streams(self, size, tid="g" * 16):
+        """Fake yt-dlp offering one googlevideo stream (format 308) and one other host."""
+        fmts = [
+            {"url": self.GV % (size, int(time.time()) + 7200), "vcodec": "vp9",
+             "acodec": "none", "protocol": "https", "height": 1440, "fps": 60,
+             "ext": "webm", "format_id": "308"},
+            {"url": "https://cdn.example/720", "vcodec": "avc1.4d401f", "acodec": "none",
+             "protocol": "https", "height": 720, "fps": 30, "ext": "mp4",
+             "format_id": "136"},
+        ]
+        video, calls = self._fake_ytdlp(info={"formats": fmts})
+        self._video_track(tid)
+        return video, calls
+
+    def _fake_upstream(self, video, blob, fail=None):
+        """Replace video._urlopen with an in-memory googlevideo: honours bounded
+        Range headers, records them, and can fail per call via fail(n, req)."""
+        log = {"ranges": [], "headers": [], "open": 0}
+
+        class Resp:
+            def __init__(self, data, a, b):
+                self.status = 206
+                self.headers = {"Content-Range": "bytes %d-%d/%d" % (a, b, len(blob)),
+                                "Content-Type": "video/webm",
+                                "Content-Length": str(len(data))}
+                self._data, self._pos, self.closed = data, 0, False
+                log["open"] += 1
+
+            def read(self, n=-1):
+                n = len(self._data) - self._pos if n is None or n < 0 else n
+                out = self._data[self._pos:self._pos + n]
+                self._pos += len(out)
+                return out
+
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    log["open"] -= 1
+
+        def urlopen(req, timeout=None):
+            rng = req.get_header("Range")
+            log["ranges"].append(rng)
+            log["headers"].append({k.lower() for k, _ in req.header_items()})
+            if fail:
+                r = fail(len(log["ranges"]), req)
+                if r is not None:
+                    return r
+            a, b = (int(x) for x in rng[len("bytes="):].split("-"))
+            if a >= len(blob):
+                raise urllib.error.HTTPError(req.full_url, 416, "range", {}, None)
+            b = min(b, len(blob) - 1)
+            return Resp(blob[a:b + 1], a, b)
+
+        video._urlopen = urlopen
+        self.addCleanup(setattr, video, "_urlopen", draai.video._real_urlopen)
+        return log, Resp
+
+    def _live(self):
+        httpd = sp.ThreadingHTTPServer(("127.0.0.1", 0), sp.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return "http://127.0.0.1:%d" % httpd.server_address[1]
+
+    def _get(self, url, rng=None):
+        req = urllib.request.Request(url, headers={"Range": rng} if rng else {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            e.close()
+            return e.code, dict(e.headers), body
+
+    def test_video_api_points_googlevideo_at_the_engine(self):
+        video, calls = self._gv_streams(5000)
+        streams = video.video_streams("g" * 16)
+        self.assertEqual([(s["id"], s["size"]) for s in streams], [("308", 5000), ("136", None)])
+        base = self._live()
+        code, _, body = self._get(base + "/api/video?id=" + "g" * 16)
+        self.assertEqual(code, 200)
+        got = json.loads(body.decode("utf-8"))["streams"]
+        self.assertEqual(got[0], {"url": "/api/video/stream/%s/308" % ("g" * 16), "height": 1440,
+                                  "fps": 60, "vcodec": "vp9", "ext": "webm"})
+        self.assertEqual(got[1]["url"], "https://cdn.example/720")   # other hosts: as before
+        self.assertNotIn("googlevideo", body.decode("utf-8"))
+
+    def test_video_stream_serves_ranges_in_bounded_chunks(self):
+        blob = bytes(range(256)) * 14 + b"tail"              # 3588 bytes
+        video, calls = self._gv_streams(len(blob))
+        video.CHUNK = 1000
+        self.addCleanup(setattr, video, "CHUNK", 10 * 1024 * 1024)
+        log, _ = self._fake_upstream(video, blob)
+        url = self._live() + "/api/video/stream/%s/308" % ("g" * 16)
+
+        code, h, body = self._get(url, "bytes=0-")            # what <video> sends
+        self.assertEqual(code, 206)
+        self.assertEqual(body, blob)
+        self.assertEqual(h["Content-Range"], "bytes 0-3587/3588")
+        self.assertEqual(h["Content-Length"], "3588")
+        self.assertEqual(h["Accept-Ranges"], "bytes")
+        self.assertEqual(h["Content-Type"], "video/webm")
+        self.assertEqual(log["ranges"], ["bytes=0-999", "bytes=1000-1999",
+                                         "bytes=2000-2999", "bytes=3000-3587"])
+        for hs in log["headers"]:
+            self.assertFalse(hs & {"referer", "cookie", "origin"})
+
+        log["ranges"].clear()                                  # a seek into the middle
+        code, h, body = self._get(url, "bytes=1500-2600")
+        self.assertEqual((code, body), (206, blob[1500:2601]))
+        self.assertEqual(h["Content-Range"], "bytes 1500-2600/3588")
+        self.assertEqual(log["ranges"], ["bytes=1500-2499", "bytes=2500-2600"])
+
+        code, h, body = self._get(url, "bytes=-88")            # suffix range
+        self.assertEqual((code, body), (206, blob[-88:]))
+        code, h, body = self._get(url)                         # no Range at all
+        self.assertEqual((code, body, h["Content-Length"]), (200, blob, "3588"))
+        code, h, body = self._get(url, "bytes=9999-")
+        self.assertEqual(code, 416)
+        self.assertEqual(h["Content-Range"], "bytes */3588")
+        self.assertEqual(log["open"], 0)                       # every upstream response closed
+        self.assertEqual(len(calls()), 1)                      # yt-dlp ran once, cache reused
+
+    def test_video_stream_refuses_anything_it_did_not_resolve(self):
+        video, calls = self._gv_streams(5000)
+        log, _ = self._fake_upstream(video, b"x" * 5000)
+        base = self._live() + "/api/video/stream/"
+        for path in ("g" * 16 + "/136",                         # resolved, but not googlevideo
+                     "g" * 16 + "/999",                         # no such stream
+                     "0" * 16 + "/308",                         # no such set
+                     "g" * 16 + "/308/extra",
+                     "g" * 16):
+            code, h, body = self._get(base + path, "bytes=0-")
+            self.assertEqual(code, 404, path)
+            self.assertIsInstance(json.loads(body.decode("utf-8"))["error"], str)
+        self.assertEqual(log["ranges"], [])
+        # a redirect may only stay on googlevideo over https
+        red = draai.video._SafeRedirect()
+        req = urllib.request.Request(self.GV % (1, 1), headers={"Range": "bytes=0-9"})
+        with self.assertRaises(urllib.error.HTTPError):
+            red.redirect_request(req, None, 302, "Found", {}, "https://evil.example/x")
+        with self.assertRaises(urllib.error.HTTPError):
+            red.redirect_request(req, None, 302, "Found", {}, "http://rr2.googlevideo.com/v")
+        ok = red.redirect_request(req, None, 302, "Found", {}, "https://rr2---x.googlevideo.com/v")
+        self.assertEqual(ok.get_header("Range"), "bytes=0-9")
+
+    def test_video_stream_reresolves_an_expired_link_once(self):
+        blob = b"v" * 2500
+        video, calls = self._gv_streams(len(blob))
+        video.CHUNK = 1000
+        self.addCleanup(setattr, video, "CHUNK", 10 * 1024 * 1024)
+
+        def expired_first(n, req):
+            if n == 1:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        log, _ = self._fake_upstream(video, blob, fail=expired_first)
+        url = self._live() + "/api/video/stream/%s/308" % ("g" * 16)
+        code, h, body = self._get(url, "bytes=0-")
+        self.assertEqual((code, body), (206, blob))
+        self.assertEqual(len(calls()), 2)                      # yt-dlp asked once more
+
+        def always(n, req):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        log, _ = self._fake_upstream(video, blob, fail=always)
+        code, h, body = self._get(url, "bytes=0-")
+        self.assertEqual(code, 502)
+        self.assertEqual(json.loads(body.decode("utf-8")),
+                         {"error": "Couldn't load the video for this set."})
+        self.assertEqual(len(calls()), 3)                      # one re-resolve, no loop
+
+    def test_video_stream_resumes_after_an_upstream_hiccup(self):
+        blob = bytes(range(256)) * 10                          # 2560 bytes
+        video, calls = self._gv_streams(len(blob))
+        video.CHUNK = 1000
+        self.addCleanup(setattr, video, "CHUNK", 10 * 1024 * 1024)
+        holder = {}
+
+        def drop_second(n, req):
+            if n == 2:                                         # dies after 300 bytes
+                Resp = holder["Resp"]
+                r = Resp(blob[1000:2000], 1000, 1999)
+                real = r.read
+
+                def read(k=-1):
+                    if r._pos >= 300:
+                        raise ConnectionResetError("upstream went away")
+                    return real(min(k, 300 - r._pos))
+                r.read = read
+                return r
+        log, Resp = self._fake_upstream(video, blob, fail=drop_second)
+        holder["Resp"] = Resp
+        code, h, body = self._get(self._live() + "/api/video/stream/%s/308" % ("g" * 16),
+                                  "bytes=0-")
+        self.assertEqual((code, body), (206, blob))
+        self.assertEqual(log["ranges"], ["bytes=0-999", "bytes=1000-1999",
+                                         "bytes=1300-2299", "bytes=2300-2559"])
+        self.assertEqual(log["open"], 0)
+
+    def test_video_stream_stops_fetching_when_the_browser_leaves(self):
+        import socket
+        blob = b"z" * (40 * 1024 * 1024)
+        video, calls = self._gv_streams(len(blob))
+        video.CHUNK = 64 * 1024
+        self.addCleanup(setattr, video, "CHUNK", 10 * 1024 * 1024)
+        log, _ = self._fake_upstream(video, blob)
+        base = self._live()
+        host, port = base[len("http://"):].split(":")
+        s = socket.create_connection((host, int(port)), timeout=10)
+        s.sendall(("GET /api/video/stream/%s/308 HTTP/1.1\r\nHost: x\r\n"
+                   "Range: bytes=0-\r\n\r\n" % ("g" * 16)).encode())
+        got = 0
+        while got < 200 * 1024:
+            got += len(s.recv(65536))
+        s.close()
+        n, settled = -1, 0
+        for _ in range(200):                                   # wait for the handler to give up
+            time.sleep(0.02)
+            settled = settled + 1 if len(log["ranges"]) == n else 0
+            n = len(log["ranges"])
+            if settled >= 10 and log["open"] == 0:
+                break
+        self.assertLess(n, 160)                                # 640 chunks if it never stopped
+        self.assertEqual(log["open"], 0)
 
     def test_listening_delta_crediting(self):
         L = self._listen_reset()

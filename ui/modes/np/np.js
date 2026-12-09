@@ -1,7 +1,10 @@
 /* ---------------- full-screen set video ----------------
    The playing set's real video, muted, in #np's left half, kept in sync with the
    speaker through the UI clock (posSec/playing). Streams come from /api/video at
-   runtime (the engine asks the user's own yt-dlp); nothing is fetched while #np is
+   runtime (the engine asks the user's own yt-dlp). A YouTube stream's url is the
+   engine's /api/video/stream/<id>/<format>, which fetches it in bounded chunks
+   (one open-ended request is throttled below a busy 1440p60 bitrate), so each
+   height is its own url and the step-down still just swaps src; nothing is fetched while #np is
    closed, in vinyl mode, or in the demo. Any failure quietly leaves the cover; opening
    the full-screen view again gives it one fresh try. maxH is a session-only height
    ceiling (memory, never a pref): every step-down lowers it, so the next set starts

@@ -64,7 +64,8 @@ offline document: all CSS and JS inline, no CDN, no web fonts, no external
 scripts or stylesheets. Every request the browser makes is a relative
 `/api/...` call to your own engine — except the set video: while the
 full-screen view shows a set with a source link, its `<video>` streams from the
-URL `/api/video` returned at runtime (see "Set video" below). So there is
+URL `/api/video` returned at runtime: for YouTube that is the engine's own
+`/api/video/stream/...`, for other sites the CDN URL (see "Set video" below). So there is
 nothing to track you with, and the panel works with the internet unplugged
 (no video then; the cover stays). `test_ui_loads_nothing_from_the_internet`
 asserts the assembled UI contains no `https://`, no `@import`/`<link>`/external
@@ -87,7 +88,7 @@ for the better beat detector.
 | Tool | When it reaches out | Notes |
 | --- | --- | --- |
 | `yt-dlp` | You paste a URL and press import | User-initiated per request. `CLAUDE.md` rule 4 — no site-specific downloader code ships here. |
-| `yt-dlp` (set video) | You open the full-screen view of a set that has a source link, or the next set with a link starts while it is open | One metadata request (`-J`, nothing downloaded) to the source site via `GET /api/video`, cached per set until its stream links expire. The browser then streams the video straight from the source site's video CDN while you watch. |
+| `yt-dlp` (set video) | You open the full-screen view of a set that has a source link, or the next set with a link starts while it is open | One metadata request (`-J`, nothing downloaded) to the source site via `GET /api/video`, cached per set until its stream links expire. While you watch, the engine fetches a YouTube video from `*.googlevideo.com` in 10 MiB Range chunks for the browser (`/api/video/stream/<id>/<format>`); other sites' video the browser streams straight from their CDN. |
 | `beat_this` | First analysis of a track, to fetch its model **once** | Not per-request and not visible in the UI, so it is called out here explicitly. Avoid it entirely by placing the checkpoint at `<config>/beat_this.ckpt` — DRAAI then passes `--model <path>` and the download path never runs. |
 
 The `beat_this` case is the one worth stating plainly, because it is the only
@@ -104,12 +105,21 @@ checkpoint removes the question either way, and is what the README recommends.
 with yt-dlp carries its source link in its tags. When you open the full-screen
 view of such a set, the engine runs your own yt-dlp once (`draai/video.py`,
 argv list, no shell, `--` before the URL) to ask the source site for the
-set's video streams, and the browser plays the video directly from that
-site's video CDN while you watch. So the source site sees your IP and that
+set's video streams. While you watch, a YouTube video's bytes come through
+the engine: the browser plays `/api/video/stream/<track id>/<format id>`, and
+the engine fetches that stream from `*.googlevideo.com` in bounded 10 MiB
+Range requests (one open-ended request is throttled to ~1.75x the average
+bitrate, which busy 1440p60 passages outrun). Other sites' video the browser
+plays directly from that site's CDN. So the source site sees your IP and that
 you are watching that video — the same as watching it there. Nothing else is
-sent: no account, no cookies, no library data, and no `Referer` — the UI's
+sent: no account, no cookies, no library data, and no `Referer` (the engine's
+fetch sends none; for direct CDN playback the UI's
 `<meta name="referrer" content="no-referrer">` keeps the engine's LAN address
-out of the CDN request. Without yt-dlp installed, or
+out of the request). The stream route is not a proxy: it takes no URL, only a
+track id and a format id the engine resolved itself with yt-dlp; it fetches
+only https `*.googlevideo.com` URLs (redirects elsewhere are refused); signed
+stream URLs are never logged and never sent to the browser. An expired link
+(403/404/410) is re-resolved with yt-dlp once, then the error is a sentence. Without yt-dlp installed, or
 for a set without a source link, nothing happens. The link itself never
 leaves the engine except as yt-dlp's argument; `/api/tracks` only exposes
 `has_video`. `CLAUDE.md` rule 3 records this exception.

@@ -25,7 +25,7 @@ from draai.cars import list_cars, list_traffic
 from draai.cast import cast_cmd
 from draai.local import local_cmd, local_set_sleep
 from draai.listening import listened_snapshot, status_and_observe, trackinfo_snapshot
-from draai.video import VideoError, video_streams
+from draai.video import VideoError, VideoStream, public_streams
 from draai.deletion import MAX_IDS as MAX_DELETE_IDS, delete_allowed, delete_tracks
 from draai.backends import (avt, browse_queue, enqueue_tracks, get_eq, get_rooms,
     group_join, group_leave, play_tracks, queue_jump, queue_move,
@@ -520,9 +520,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/video":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             try:
-                self.send_json({"streams": video_streams(qs.get("id", [""])[0])})
+                self.send_json({"streams": public_streams(qs.get("id", [""])[0])})
             except VideoError as e:
                 self.send_json({"error": str(e)}, e.status)
+        elif path.startswith("/api/video/stream/"):
+            self.serve_video_stream(path)
         elif path.startswith("/api/rooms"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             spk = speaker_by_uuid(qs.get("speaker", [""])[0])
@@ -864,6 +866,61 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, 502)
         except Exception as e:
             self.send_json({"error": "Unexpected problem: %s" % e}, 500)
+
+    # -- set video, fetched from googlevideo in bounded chunks ----------------
+    def serve_video_stream(self, path):
+        """/api/video/stream/<track id>/<stream id>: Range/206 for the browser's
+        <video>; the bytes come from VideoStream (see draai/video.py)."""
+        parts = path.split("/")
+        if len(parts) != 6 or not parts[4] or not parts[5]:
+            self.send_json({"error": "This video stream isn't available any more."}, 404)
+            return
+        tid, sid = urllib.parse.unquote(parts[4]), urllib.parse.unquote(parts[5])
+        start, end, suffix = 0, None, None
+        rng = self.headers.get("Range")
+        m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip()) if rng else None
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else None
+            else:
+                suffix = int(m.group(2))
+            if end is not None and end < start:
+                m = None
+        if not m:
+            rng = None
+            start, end, suffix = 0, None, None
+        try:
+            vs = VideoStream(tid, sid, start, end, suffix)
+        except VideoError as e:
+            if e.status == 416:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%s" % (getattr(e, "total", None) or "*"))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_json({"error": str(e)}, e.status)
+            return
+        length = vs.end - vs.start + 1
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", vs.ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if rng:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (vs.start, vs.end, vs.total))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        sent, gen = 0, vs.chunks()
+        try:
+            for data in gen:
+                self.wfile.write(data)
+                sent += len(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, VideoError):
+            pass        # the browser seeked/left, or upstream is gone for good
+        finally:
+            gen.close()
+            if sent < length:
+                self.close_connection = True   # the body is short: never reuse this socket
 
     # -- media serving with Range support ------------------------------------
     def serve_media(self, path, head):

@@ -95,7 +95,8 @@ GET endpoints (`draai/server.py:312-482`):
 | `/api/queue` | 367 | That speaker's current play queue |
 | `/api/art` | 378 | Embedded album art blob for a track id |
 | `/api/analysis` | 393 | Cached loudness/band analysis for a track id |
-| `/api/video` | 490 | `?id=<track id>`: the set's direct video streams, resolved by the user's own yt-dlp (`draai/video.py`, `-J --no-playlist -- <source_url>`, 30 s timeout, nothing downloaded). 200 `{"streams": [{url, height, fps, vcodec, ext}]}` — video-only `https` formats with a positive height, tallest first (`fps` 0 when unknown). Cached per track until 5 min before the earliest `expire=` in the stream URLs (1 h if none); a per-track lock means concurrent requests run yt-dlp once. Errors are `{"error": sentence}`: no source link 404 "This set has no video link.", no yt-dlp 404 "Install yt-dlp to see set videos.", yt-dlp failure/timeout/bad JSON 502 "Couldn't load the video for this set.", nothing usable 404 "No video stream was found for this set." |
+| `/api/video` | 490 | `?id=<track id>`: the set's direct video streams, resolved by the user's own yt-dlp (`draai/video.py`, `-J --no-playlist -- <source_url>`, 30 s timeout, nothing downloaded). 200 `{"streams": [{url, height, fps, vcodec, ext}]}` (`public_streams`) — video-only `https` formats with a positive height, tallest first (`fps` 0 when unknown). Cached per track until 5 min before the earliest `expire=` in the stream URLs (1 h if none); a per-track lock means concurrent requests run yt-dlp once. Errors are `{"error": sentence}`: no source link 404 "This set has no video link.", no yt-dlp 404 "Install yt-dlp to see set videos.", yt-dlp failure/timeout/bad JSON 502 "Couldn't load the video for this set.", nothing usable 404 "No video stream was found for this set." |
+| `/api/video/stream/<track id>/<format id>` | 526 | The set video's bytes for the browser's `<video>`, see "Set video stream" below. Only for streams on `*.googlevideo.com`; any other id → 404 `{"error": "This video stream isn't available any more."}` |
 | `/api/rooms` | 396 | Grouping topology visible to a speaker |
 | `/api/eq` | 403 | Current bass/treble/loudness for a speaker |
 | `/api/access` | 413 | LAN URL other devices can use to reach this server (guest mode) |
@@ -184,6 +185,42 @@ both `GET /media/<id>/<name>` (`:325-326`) and `HEAD /media/<id>/<name>`
 Sonos issues Range requests routinely (to seek, and sometimes just to probe
 duration), so without this the file plays once from byte 0 and skipping /
 resuming breaks silently.
+
+### Set video stream (`/api/video/stream/<track id>/<format id>`)
+
+YouTube paces one open-ended download of a video-only stream to roughly 1.75x
+its average bitrate (measured: ~20 Mbit/s for an 11.6 Mbit/s 1440p60 VP9
+stream), while a bounded Range request arrives at line speed (~140 Mbit/s).
+A busy animated 1440p60 passage peaks at 40 Mbit/s for 10 s, so a plain
+`<video src=googlevideo>` stalled. So for googlevideo streams `/api/video`
+returns a local URL instead (`public_streams` in `draai/video.py`; other hosts
+keep their direct URL), and `serve_video_stream` (`draai/server.py:871`) serves
+it with Range support backed by `VideoStream` (`draai/video.py`):
+
+1. `<format id>` is yt-dlp's `format_id` (`[A-Za-z0-9_.-]{1,40}`), else
+   `n<position>`; it is looked up in the per-set stream cache
+   (`video_streams`), so the browser never passes a URL. Only https
+   `*.googlevideo.com` stream URLs are fetched (`STREAM_HOSTS`), and the
+   opener's redirect handler (`_SafeRedirect`) refuses redirects off them.
+   Upstream requests carry `Range` and a generic `User-Agent`; no cookies, no
+   `Referer`.
+2. The browser's `Range` is parsed like `serve_media` (`bytes=a-b`, `bytes=a-`,
+   `bytes=-n`); none means 200 for the whole stream. The total size comes
+   from yt-dlp's `filesize`/the URL's `clen=`, confirmed by the first
+   upstream `Content-Range`. Past the end → 416 `bytes */<size>`.
+3. The first upstream chunk is opened before any header is sent, so failures
+   still become a JSON sentence: 403/404/410 re-resolves the set once with
+   yt-dlp (`video_streams(tid, stale_url=...)` drops the cache only if it
+   still holds that URL), a network error retries once, otherwise 502
+   "Couldn't load the video for this set.".
+4. The body streams as it arrives, `CHUNK` (10 MiB) per upstream request,
+   64 KiB writes. An upstream read that dies mid-chunk resumes from the
+   current byte with a new request. If the browser leaves (seek, step-down,
+   view closed), the write fails, the generator closes the upstream request
+   and nothing more is fetched; a short body closes the keep-alive socket.
+
+Nothing is cached on disk and nothing is logged (the signed URLs would leak
+into logs).
 
 ### Track identity: the id is the contract
 
