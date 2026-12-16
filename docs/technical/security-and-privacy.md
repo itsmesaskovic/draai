@@ -120,8 +120,8 @@ track id and a format id the engine resolved itself with yt-dlp; it fetches
 only https `*.googlevideo.com` URLs (redirects elsewhere are refused); signed
 stream URLs are never logged and never sent to the browser. An expired link
 (403/404/410) is re-resolved with yt-dlp once, then the error is a sentence. Without yt-dlp installed, or
-for a set without a source link, nothing happens. The link itself never
-leaves the engine only as yt-dlp's argument and in `/api/track_info` (the
+for a set without a source link, nothing happens. The link itself only
+leaves the engine as yt-dlp's argument and in `/api/track_info` (the
 song-info dialog shows it as a link); `/api/tracks` only exposes `has_video`. `CLAUDE.md` rule 3 records this exception.
 
 Neither tool changes the guarantee for a default install: **with nothing
