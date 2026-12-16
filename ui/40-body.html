@@ -122,4 +122,22 @@
     </div>
   </div>
 </div>
+<!-- song info (see openInfoModal) -->
+<div id="infoOverlay" class="hidden">
+  <div class="dbox" role="dialog" aria-modal="true" aria-labelledby="infoTitle">
+    <h3 id="infoTitle"></h3>
+    <small id="infoArtist" class="infoartist"></small>
+    <dl class="infolist">
+      <dt>Source</dt><dd id="infoSource"></dd>
+      <dt>File</dt><dd id="infoPath"></dd>
+      <dt>Size</dt><dd id="infoSize"></dd>
+      <dt>Duration</dt><dd id="infoDur"></dd>
+      <dt>Added</dt><dd id="infoAdded"></dd>
+    </dl>
+    <div class="rowbtns">
+      <button class="btn" id="infoReveal">Show in Finder</button>
+      <button class="btn" id="infoClose">Close</button>
+    </div>
+  </div>
+</div>
 

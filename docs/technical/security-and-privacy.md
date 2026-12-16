@@ -121,14 +121,14 @@ only https `*.googlevideo.com` URLs (redirects elsewhere are refused); signed
 stream URLs are never logged and never sent to the browser. An expired link
 (403/404/410) is re-resolved with yt-dlp once, then the error is a sentence. Without yt-dlp installed, or
 for a set without a source link, nothing happens. The link itself never
-leaves the engine except as yt-dlp's argument; `/api/tracks` only exposes
-`has_video`. `CLAUDE.md` rule 3 records this exception.
+leaves the engine only as yt-dlp's argument and in `/api/track_info` (the
+song-info dialog shows it as a link); `/api/tracks` only exposes `has_video`. `CLAUDE.md` rule 3 records this exception.
 
 Neither tool changes the guarantee for a default install: **with nothing
 optional installed, no DRAAI process ever contacts the internet.**
 
 **Permanent delete is local-only.** `POST /api/delete` removes music files
-from disk for good — there is no Trash. It is the one endpoint that is *not*
+from disk for good — there is no Trash. The Songs row trash button uses the same endpoint and the same local-only check. It is the one endpoint that is *not*
 open to the LAN: `deletion.delete_allowed()` runs before the request body is
 even read, and every check must hold or the engine answers 403 with
 "Deleting only works in DRAAI on this Mac.":

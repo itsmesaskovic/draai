@@ -83,6 +83,24 @@ def _load_remote():
         return REMOTE_FALLBACK
 
 
+def track_info(track_id):
+    """Facts for the song-info dialog, or None for an unknown track."""
+    with state_lock:
+        t = tracks_by_id.get(track_id or "")
+        t = dict(t) if t else None
+    if not t:
+        return None
+    try:
+        size = os.path.getsize(t["path"])
+    except OSError:
+        size = None
+    dur = int(trackinfo_snapshot().get(t["id"], {}).get("dur", 0) or 0)
+    return {"id": t["id"], "title": t.get("title", ""),
+            "artist": t.get("artist", ""), "path": t["path"], "size": size,
+            "source_url": t.get("source_url") or "", "dur": dur,
+            "added": t.get("added", 0)}
+
+
 def reveal_in_finder(track_id):
     """Open Finder at a library track's location. Path-guarded."""
     with state_lock:
@@ -434,6 +452,13 @@ class Handler(BaseHTTPRequestHandler):
                             "version": __version__,
                             "install": install_kind(),
                             "last_speaker": config.get("last_speaker")})
+        elif path == "/api/track_info":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            info = track_info(qs.get("id", [""])[0])
+            if info is None:
+                self.send_json({"error": "That track isn't in your library anymore."}, 404)
+            else:
+                self.send_json(info)
         elif path == "/api/tracks":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             query = (qs.get("q", [""])[0] or "").lower().strip()

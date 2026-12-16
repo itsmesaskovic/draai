@@ -1609,6 +1609,53 @@ class DraaiTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def _get_track_info(self, tid):
+        httpd = sp.ThreadingHTTPServer(("127.0.0.1", 0), sp.Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/track_info?id=%s" % (port, tid),
+                    timeout=5) as r:
+                return json.load(r)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_track_info_fields(self):
+        L = self._listen_reset()
+        path = os.path.join(self.tmp, "i.mp3")
+        make_mp3(path, "I-Set", "I-DJ")
+        sp.scan_all()
+        t = [t for t in sp.tracks if t["title"] == "I-Set"][0]
+        tid = t["id"]
+        url = "https://www.youtube.com/watch?v=abc"
+        sp.tracks_by_id[tid]["source_url"] = url
+        L.note_track(tid, 5400, 1700000000.0)
+        got = self._get_track_info(tid)
+        self.assertEqual(got["path"], t["path"])
+        self.assertEqual(got["size"], os.path.getsize(t["path"]))
+        self.assertEqual(got["source_url"], url)
+        self.assertEqual(got["dur"], 5400)
+        self.assertEqual(got["added"], t.get("added", 0))
+        self.assertEqual((got["title"], got["artist"]), ("I-Set", "I-DJ"))
+
+    def test_track_info_missing_file(self):
+        self._listen_reset()
+        path = os.path.join(self.tmp, "m.mp3")
+        make_mp3(path, "M-Set", "M-DJ")
+        sp.scan_all()
+        tid = [t for t in sp.tracks if t["title"] == "M-Set"][0]["id"]
+        os.remove(path)
+        self.assertIsNone(self._get_track_info(tid)["size"])
+
+    def test_track_info_unknown_id(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._get_track_info("0" * 16)
+        self.assertEqual(cm.exception.code, 404)
+        self.assertEqual(json.load(cm.exception)["error"],
+                         "That track isn't in your library anymore.")
+
     def test_read_tags_source_url(self):
         url = "https://www.youtube.com/watch?v=abc"
         p = os.path.join(self.tmp, "v.mp3")
