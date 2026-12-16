@@ -73,6 +73,9 @@ ffmpeg -v error -t 43200 -i <path> -ac 1 -ar 8000 [-af <filter>] -f s16le -
   not decode audio" if the envelope ends up empty
   (`draai/analysis.py:63-64`), not as detailed diagnostics.
 
+Background decodes (analysis ffmpeg, beat tools, the yt-dlp import download) run under
+`nice -n 10` via `background_argv()` in `draai/util.py`, so they never compete with playback.
+
 ### Four passes: full band + three filtered bands
 
 `_analyze()` (`draai/analysis.py:68-107`) calls `_stream_envelope`

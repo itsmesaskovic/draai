@@ -10,6 +10,7 @@ import threading
 
 from draai.constants import CONFIG_DIR
 from draai.media import find_tool
+from draai.util import background_argv
 from draai.state import tracks_by_id, state_lock
 
 ANALYSIS_DIR = os.path.join(CONFIG_DIR, "analysis")
@@ -103,7 +104,7 @@ def _stream_envelope(ffmpeg, path, afilter=None):
     if afilter:
         cmd += ["-af", afilter]
     cmd += ["-f", "s16le", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(background_argv(cmd), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
     win_bytes = int(ANALYSIS_SR * ANALYSIS_STEP) * 2
     out, buf = [], b""
@@ -141,7 +142,7 @@ def _stream_envelope_stereo(ffmpeg, path):
     import array
     cmd = [ffmpeg, "-v", "error", "-t", str(ANALYSIS_MAX_SEC), "-i", path,
            "-ac", "2", "-ar", str(ANALYSIS_SR), "-f", "s16le", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(background_argv(cmd), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
     win_bytes = int(ANALYSIS_SR * ANALYSIS_STEP) * 2 * 2   # frames * 2ch * 2 bytes
     outL, outR, buf = [], [], b""
@@ -616,8 +617,9 @@ def _beats_via_beat_this(tool, path, ffmpeg):
     try:
         wav = os.path.join(tmpdir, "a.wav")
         out = os.path.join(tmpdir, "a.beats")
-        subprocess.run([ffmpeg, "-v", "error", "-t", str(ANALYSIS_MAX_SEC),
-                        "-i", path, "-ac", "1", "-ar", "22050", "-y", wav],
+        subprocess.run(background_argv(
+                       [ffmpeg, "-v", "error", "-t", str(ANALYSIS_MAX_SEC),
+                        "-i", path, "-ac", "1", "-ar", "22050", "-y", wav]),
                        check=True, timeout=BEAT_TOOL_TIMEOUT,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cmd = [tool, "--gpu", "-1", "-o", out]
@@ -625,7 +627,7 @@ def _beats_via_beat_this(tool, path, ffmpeg):
         if os.path.isfile(ckpt):
             cmd += ["--model", ckpt]
         cmd.append(wav)
-        subprocess.run(cmd, check=True, timeout=BEAT_TOOL_TIMEOUT,
+        subprocess.run(background_argv(cmd), check=True, timeout=BEAT_TOOL_TIMEOUT,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         times = []
         with open(out) as f:
@@ -640,7 +642,7 @@ def _beats_via_beat_this(tool, path, ffmpeg):
 
 def _beats_via_aubio(tool, path):
     """aubiotrack prints one beat time per line and reads mp3 itself."""
-    r = subprocess.run([tool, path], capture_output=True, text=True,
+    r = subprocess.run(background_argv([tool, path]), capture_output=True, text=True,
                        timeout=BEAT_TOOL_TIMEOUT)
     times = []
     for line in r.stdout.split():

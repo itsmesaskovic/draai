@@ -146,7 +146,8 @@ distinguishes the two at runtime by checking whether `sys.argv[0]` ends in
 `install_autostart()` (`draai/install.py`) writes a launchd plist
 to `~/Library/LaunchAgents/com.draai.player.plist` with
 `RunAtLoad=true`, `KeepAlive=true`, and stdout/stderr redirected to
-`~/Library/Logs/draai.log`. The `ProgramArguments` array is built from
+`~/Library/Logs/draai.log`. It also sets `ProcessType=Interactive`: without it
+launchd throttles an agent's CPU and I/O and playback stutters under load. The `ProgramArguments` array is built from
 `_launch_args()`:
 - If launched from a `.pyz` (argv0 ends in `.pyz`): `[python, argv0,
   "--headless"]`, working directory = the `.pyz`'s own directory.

@@ -590,6 +590,44 @@ class DraaiTests(unittest.TestCase):
             os.environ["HOME"] = old_home
             shutil.rmtree(home, ignore_errors=True)
 
+    def test_install_autostart_plist_is_interactive(self):
+        import io, contextlib
+        from draai import install
+        home = tempfile.mkdtemp()
+        old_home, old_kind = os.environ.get("HOME"), install.install_kind
+        old_run = install.subprocess.run
+        os.environ["HOME"] = home
+        install.install_kind = lambda path=None: "source"
+        install.subprocess.run = lambda *a, **k: None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                install.install_autostart()
+            with open(os.path.join(home, "Library", "LaunchAgents",
+                                   "com.draai.player.plist")) as f:
+                self.assertIn("<key>ProcessType</key><string>Interactive</string>",
+                              f.read())
+        finally:
+            install.subprocess.run = old_run
+            install.install_kind = old_kind
+            os.environ["HOME"] = old_home
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_background_argv(self):
+        from draai import util
+        import shutil as _sh
+        old = _sh.which
+        try:
+            _sh.which = lambda name: "/usr/bin/nice"
+            self.assertEqual(util.background_argv(["ffmpeg", "-i", "x"]),
+                             ["/usr/bin/nice", "-n", "10", "ffmpeg", "-i", "x"])
+            _sh.which = lambda name: None
+            argv = ["ffmpeg", "-i", "x"]
+            out = util.background_argv(argv)
+            self.assertEqual(out, argv)
+            self.assertIsNot(out, argv)
+        finally:
+            _sh.which = old
+
     def test_running_engine_detection(self):
         """`draai` with DRAAI already running opens that one instead of
         starting a second engine on the next port."""
@@ -2408,7 +2446,7 @@ class DraaiTests(unittest.TestCase):
         self.assertEqual(
             draai.local.build_argv("ffmpeg", "/m/a.mp3", 12.5, 30, 2),
             ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-             "-ss", "12.500", "-i", "/m/a.mp3", "-vn", "-af", "volume=0.300",
+             "-ss", "12.500", "-i", "/m/a.mp3", "-vn", "-af", "volume=0.300,asetnsamples=n=12288:p=0",
              "-f", "audiotoolbox", "-audio_device_index", "2",
              "-progress", "pipe:1", "-"])
 
@@ -2455,7 +2493,7 @@ class DraaiTests(unittest.TestCase):
             draai.local.local_set_volume(spk, v)
         time.sleep(0.45)
         self.assertEqual(len(spawned), 2)
-        self.assertIn("volume=0.490", spawned[1].argv)
+        self.assertIn("volume=0.490,asetnsamples=n=12288:p=0", spawned[1].argv)
         self.assertEqual(sp.config["local_volume"]["MAC_JABRA-OUT"], 49)
 
     def test_local_device_gone_stops_with_sentence(self):

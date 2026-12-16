@@ -27,6 +27,11 @@ FAST_FAIL_SECS = 1.0        # non-zero exit this soon after spawn = unplayable f
 LOCAL_REFRESH_TTL = 3.0     # seconds; /api/state re-enumerates CoreAudio at most this often
 FFMPEG_CACHE_TTL = 30.0     # seconds; how long a find_tool("ffmpeg") answer is trusted
 STALL_SECS = 5.0            # PLAYING with no progress this long = ffmpeg is hung
+# ffmpeg's audiotoolbox muxer keeps exactly two AudioQueue buffers, each sized to the
+# incoming packet. pcm packets are ~1024-1152 samples (~25 ms), so by default only ~50 ms
+# of audio is queued and any scheduling hiccup is audible. The muxer has no buffer option,
+# so we make the packets bigger with asetnsamples instead.
+OUTPUT_FRAME_SAMPLES = 12288  # per audiotoolbox buffer; ffmpeg keeps 2 -> ~0.55 s queued at 44.1 kHz
 
 _ffmpeg_cache = [0.0, False]            # [checked at (monotonic), found]
 
@@ -206,7 +211,7 @@ def _spawn(argv):
 def build_argv(ffmpeg, path, start, volume, index):
     return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-ss", "%.3f" % start, "-i", path, "-vn",
-            "-af", "volume=%.3f" % (volume / 100.0),
+            "-af", "volume=%.3f,asetnsamples=n=%d:p=0" % (volume / 100.0, OUTPUT_FRAME_SAMPLES),
             "-f", "audiotoolbox", "-audio_device_index", str(index),
             "-progress", "pipe:1", "-"]
 

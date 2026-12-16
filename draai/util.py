@@ -33,6 +33,17 @@ def parse_ipv4_addrs(text):
     return out
 
 
+BACKGROUND_NICE = 10
+
+
+def background_argv(argv):
+    """Run a heavy background tool (analysis decode, import) below playback's priority, so it
+    can never starve the music. `nice` is POSIX; without it the argv runs unchanged."""
+    import shutil
+    nice = shutil.which("nice")
+    return [nice, "-n", str(BACKGROUND_NICE)] + list(argv) if nice else list(argv)
+
+
 def local_ipv4_addrs():
     """Every LAN IPv4 address on this machine (stdlib only). Multicast discovery
     must be sent on each LAN one: with a VPN up, the default multicast route

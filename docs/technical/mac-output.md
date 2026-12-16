@@ -98,6 +98,14 @@ Warm-up in `__main__` keeps retrying until a Sonos/Cast device answers.
 AirPlay receivers are not exposed as CoreAudio devices (macOS routes them
 internally) and AirPlay 2 needs crypto the stdlib lacks. Out of scope.
 
+## Output buffer
+
+ffmpeg's `audiotoolbox` muxer keeps exactly two AudioQueue buffers, each sized to
+the incoming packet (~25 ms of pcm), so only ~50 ms is queued and any scheduling
+hiccup is audible. The muxer has no buffer option, so `build_argv` appends
+`asetnsamples=n=12288:p=0` (`OUTPUT_FRAME_SAMPLES`) to the filter chain: ~0.55 s
+queued at 44.1 kHz, and `p=0` avoids padding the last frame with silence.
+
 ## Gotchas
 
 - The `slay` buffer list has an 8-byte header on 64-bit (pointer alignment),
