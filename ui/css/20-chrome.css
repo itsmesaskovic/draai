@@ -114,6 +114,7 @@
 .rright .alb{font-size:12.5px;color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px;text-align:right}
 .row .acts{display:flex;gap:4px;width:40px;justify-content:flex-end;opacity:0;transition:.14s;pointer-events:none}
 .row:hover .acts{opacity:1;pointer-events:auto}
+.row .acts.racts{width:auto}
 #qRows .row .acts{width:auto;opacity:1;pointer-events:auto}
 .row.sel{background:rgb(var(--ac) / .10);box-shadow:inset 3px 0 0 rgb(var(--ac));border-bottom-color:transparent}
 .rthumb .selball{position:absolute;inset:0;margin:auto;width:20px;height:20px;border-radius:50%;border:2px solid var(--line2);background:rgb(8 8 11 / .45)}
@@ -194,7 +195,7 @@
 .slider::-moz-range-thumb{width:13px;height:13px;border:none;border-radius:50%;background:#fff;box-shadow:0 0 8px rgb(var(--ac));cursor:pointer}
 
 /* --- permanent delete: confirmation modal + destructive button --- */
-#delOverlay{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(6px);z-index:70;display:flex;align-items:center;justify-content:center}
+#delOverlay,#infoOverlay{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(6px);z-index:70;display:flex;align-items:center;justify-content:center}
 .dbox{width:min(440px,92vw);background:var(--elev2);border:1px solid var(--line2);border-radius:16px;padding:20px;box-shadow:0 30px 90px rgba(0,0,0,.6);display:flex;flex-direction:column;gap:10px}
 .dbox h3{margin:0;font-size:15.5px;line-height:1.35;overflow-wrap:anywhere}
 .dbox p{margin:0 0 6px;font-size:13px;line-height:1.5;color:var(--dim);overflow-wrap:anywhere}
@@ -210,3 +211,10 @@
 .ytsetup .spin{display:inline-block;vertical-align:-2px;margin-right:4px}
 .ytmore{font-size:12px;color:var(--dim2);text-align:left;padding:0}
 .ytmore:hover{color:var(--tx)}
+
+/* --- song info dialog --- */
+.dbox .infoartist{color:var(--dim);font-size:12.5px;margin-top:-6px;overflow-wrap:anywhere}
+.infolist{margin:4px 0 6px;display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px}
+.infolist dt{color:var(--dim2)}
+.infolist dd{margin:0;overflow-wrap:anywhere;min-width:0}
+.infolist dd a{color:rgb(var(--ac))}
