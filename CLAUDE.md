@@ -2,7 +2,7 @@
 
 DRAAI plays local music on Sonos / IKEA Symfonisk and Google Cast /
 Chromecast speakers. One dependency-free Python engine (the `draai/` package)
-+ one self-contained HTML interface. Currently at v2.9.7, live at
++ one self-contained HTML interface. Currently at v2.9.8, live at
 github.com/itsmesaskovic/draai.
 
 Deep per-domain references for agents live in `docs/technical/` (architecture,
@@ -100,7 +100,7 @@ reference; those docs are the full story.
 
 ## Testing
 
-- `python3 tests/test_draai.py` — 135 tests, no network/speakers/ffmpeg
+- `python3 tests/test_draai.py` — 137 tests, no network/speakers/ffmpeg
   needed. SoapMock implements real Sonos queue semantics. Always run
   before committing; add tests for new engine behavior.
 - UI changes: verify by serving locally with a mocked `soap_call` (see
