@@ -827,6 +827,7 @@ async function openInfoModal(id){ if(infoBusy) return; id=String(id); infoBusy=t
   const ret=document.activeElement;
   try{
     const r=await api("/api/track_info?id="+enc(id));
+    if(delOpen()) return;
     infoReturn=ret; infoId=id;
     $("#infoTitle").textContent=r.title||"Untitled";
     $("#infoArtist").textContent=r.artist||"";

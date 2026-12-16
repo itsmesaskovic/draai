@@ -114,6 +114,7 @@
 .rright .alb{font-size:12.5px;color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px;text-align:right}
 .row .acts{display:flex;gap:4px;width:40px;justify-content:flex-end;opacity:0;transition:.14s;pointer-events:none}
 .row:hover .acts{opacity:1;pointer-events:auto}
+.row:focus-within .acts{opacity:1;pointer-events:auto}
 .row .acts.racts{width:auto}
 #qRows .row .acts{width:auto;opacity:1;pointer-events:auto}
 .row.sel{background:rgb(var(--ac) / .10);box-shadow:inset 3px 0 0 rgb(var(--ac));border-bottom-color:transparent}

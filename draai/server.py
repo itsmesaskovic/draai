@@ -94,8 +94,7 @@ def track_info(track_id):
         size = os.path.getsize(t["path"])
     except OSError:
         size = None
-    dur = int(trackinfo_snapshot().get(t["id"], {}).get("dur", 0)
-              or t.get("duration") or 0)
+    dur = int(trackinfo_snapshot().get(t["id"], {}).get("dur", 0) or 0)
     return {"id": t["id"], "title": t.get("title", ""),
             "artist": t.get("artist", ""), "path": t["path"], "size": size,
             "source_url": t.get("source_url") or "", "dur": dur,
