@@ -122,6 +122,8 @@ def install_autostart():
     log_path = os.path.join(os.path.expanduser("~"), "Library", "Logs", "draai.log")
     args, workdir = _launch_args()
     prog = "".join("<string>%s</string>" % a for a in args)
+    # ProcessType Interactive: without it launchd treats the agent as a background
+    # daemon and throttles its CPU and I/O, which starves playback under load.
     plist = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -132,6 +134,7 @@ def install_autostart():
   <key>WorkingDirectory</key><string>%s</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>%s</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>

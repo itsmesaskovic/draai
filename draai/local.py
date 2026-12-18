@@ -27,6 +27,18 @@ FAST_FAIL_SECS = 1.0        # non-zero exit this soon after spawn = unplayable f
 LOCAL_REFRESH_TTL = 3.0     # seconds; /api/state re-enumerates CoreAudio at most this often
 FFMPEG_CACHE_TTL = 30.0     # seconds; how long a find_tool("ffmpeg") answer is trusted
 STALL_SECS = 5.0            # PLAYING with no progress this long = ffmpeg is hung
+# ffmpeg's audiotoolbox muxer keeps exactly two AudioQueue buffers, each sized to the
+# incoming packet. pcm packets are ~1024-1152 samples (~25 ms), so by default only ~50 ms
+# of audio is queued and any scheduling hiccup is audible. The muxer has no buffer option,
+# so we make the packets bigger with asetnsamples instead.
+OUTPUT_FRAME_SAMPLES = 12288  # per audiotoolbox buffer; ffmpeg keeps 2 -> ~0.55 s queued at 44.1 kHz
+# On exit the muxer disposes the AudioQueue without draining it, dropping the
+# last two buffers. Two buffers of trailing silence make sure only silence is lost.
+OUTPUT_PAD_SAMPLES = 2 * OUTPUT_FRAME_SAMPLES
+# out_time_us counts audio handed to ffmpeg's output, which runs up to ~1.4 s
+# ahead of what you hear. Progress every 0.1 s lets the reader anchor the
+# position to the clock as soon as sound starts (see LocalPlayer._sync_pos).
+PROGRESS_PERIOD = 0.1
 
 _ffmpeg_cache = [0.0, False]            # [checked at (monotonic), found]
 
@@ -206,9 +218,10 @@ def _spawn(argv):
 def build_argv(ffmpeg, path, start, volume, index):
     return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-ss", "%.3f" % start, "-i", path, "-vn",
-            "-af", "volume=%.3f" % (volume / 100.0),
+            "-af", "volume=%.3f,apad=pad_len=%d,asetnsamples=n=%d:p=0"
+            % (volume / 100.0, OUTPUT_PAD_SAMPLES, OUTPUT_FRAME_SAMPLES),
             "-f", "audiotoolbox", "-audio_device_index", str(index),
-            "-progress", "pipe:1", "-"]
+            "-stats_period", "%g" % PROGRESS_PERIOD, "-progress", "pipe:1", "-"]
 
 
 players = {}
@@ -244,6 +257,7 @@ class LocalPlayer:
         self.spawned_at = 0.0
         self.progress_at = 0.0      # monotonic time of the last out_time_us advance
         self.last_us = -1
+        self.audio_at = None        # monotonic time playback of this spawn began (estimate)
         self.fail_streak = 0
         self.error = None
         self.error_seq = 0          # bumped on every NEW error so the UI toasts each once
@@ -303,6 +317,7 @@ class LocalPlayer:
         self.state = "PLAYING"
         self.spawned_at = self.progress_at = time.monotonic()
         self.last_us = -1
+        self.audio_at = None
         gen = self.gen
         threading.Thread(target=self._reader, args=(gen, proc), daemon=True).start()
         threading.Thread(target=self._watchdog, args=(gen, proc), daemon=True).start()
@@ -317,7 +332,13 @@ class LocalPlayer:
             with self.lock:
                 if gen != self.gen or self.state != "PLAYING":
                     return              # paused/seeked/respawned/stopped: not ours any more
-                if time.monotonic() - self.progress_at < STALL_SECS:
+                # Audio ffmpeg already queued keeps playing after its last
+                # progress (a whole track tail at low sample rates), so only
+                # count a stall from when that audio should have run out.
+                busy_until = self.progress_at
+                if self.audio_at is not None:
+                    busy_until = max(busy_until, self.audio_at + self.last_us / 1e6)
+                if time.monotonic() - busy_until < STALL_SECS:
                     continue
                 try:
                     proc.kill()
@@ -335,15 +356,34 @@ class LocalPlayer:
                     except ValueError:
                         continue
                     with self.lock:
-                        if gen == self.gen:
-                            self.pos = self.start + max(0, us) / 1e6
+                        if gen == self.gen and us > 0:
+                            now = time.monotonic()
+                            # Sound starts about when the first progress shows up.
+                            # If out_time ever falls behind the clock, the output ran
+                            # dry: everything queued was heard, so re-anchor there.
+                            if self.audio_at is None:
+                                self.audio_at = now
+                            else:
+                                self.audio_at = max(self.audio_at, now - us / 1e6)
                             if us > self.last_us:
                                 self.last_us = us
-                                self.progress_at = time.monotonic()
+                                self.progress_at = now
+                            self._sync_pos()
             rc = proc.wait()
         except Exception:
             rc = proc.returncode if proc.returncode is not None else 1
         self._on_exit(gen, rc)
+
+    def _sync_pos(self):
+        """Bring self.pos up to what has been heard: the time since sound
+        started, never past what ffmpeg has output, never past the track."""
+        if self.state != "PLAYING" or self.audio_at is None or self.last_us < 0:
+            return
+        heard = min(self.last_us / 1e6, max(0.0, time.monotonic() - self.audio_at))
+        pos = self.start + heard
+        tid = self.ids[self.idx] if 0 <= self.idx < len(self.ids) else None
+        dur = _duration_sec(tid) if tid else 0.0
+        self.pos = min(pos, dur) if dur > 0 and self.start < dur else pos
 
     def _on_exit(self, gen, rc):
         with self.lock:
@@ -390,6 +430,7 @@ class LocalPlayer:
         with self.lock:
             self.vol_timer = None
             if self.state == "PLAYING":
+                self._sync_pos()
                 self._spawn_current(self.pos)
         _config.save_config()
 
@@ -426,6 +467,7 @@ class LocalPlayer:
     def pause(self):
         with self.lock:
             if self.state == "PLAYING":
+                self._sync_pos()
                 self._kill()
                 self.state = "PAUSED_PLAYBACK"
 
@@ -692,6 +734,7 @@ def local_get_status(spk):
                 "volume": _volume_for(spk["uuid"]), "track_no": None,
                 "track_id": None, "pos": 0.0, "error": None, "error_seq": 0}
     with p.lock:
+        p._sync_pos()
         t = p._track()
         tid = p.ids[p.idx] if t else None
         dur = _duration_sec(tid) if tid else 0.0

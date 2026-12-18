@@ -10,6 +10,7 @@ import threading
 from draai import state
 from draai.state import yt_jobs, config
 from draai.media import find_tool
+from draai.util import background_argv
 from draai.library import scan_all
 
 
@@ -120,12 +121,12 @@ def start_import_job(url):
             # waveform and beat grid drift from the audio after every seek. In a
             # CBR file time maps linearly to bytes: a seek lands within a frame.
             try:
-                r = subprocess.run(
+                r = subprocess.run(background_argv(
                     [ytdlp, "--no-playlist", "-x", "--audio-format", "mp3",
                      "--audio-quality", "320K", "--ffmpeg-location", ffmpeg,
                      "--embed-metadata", "--embed-thumbnail",
                      "--convert-thumbnails", "jpg",
-                     "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url],
+                     "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]),
                     capture_output=True, text=True, timeout=YT_TIMEOUT)
                 if r.returncode != 0:
                     lines = [l for l in (r.stderr or r.stdout).strip().splitlines()
