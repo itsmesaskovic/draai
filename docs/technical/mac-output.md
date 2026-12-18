@@ -44,12 +44,19 @@ a CoreAudio error).
 ffmpeg reads the track file directly (no HTTP):
 
     ffmpeg -nostdin -hide_banner -loglevel error -ss <start> -i <path> -vn
-           -af volume=<v/100> -f audiotoolbox -audio_device_index <n>
-           -progress pipe:1 -
+           -af volume=<v/100>,apad=pad_len=24576,asetnsamples=n=12288:p=0
+           -f audiotoolbox -audio_device_index <n>
+           -stats_period 0.1 -progress pipe:1 -
 
-- A reader thread parses `out_time_us=` from `-progress`; position = start
-  offset + out time. Each spawn bumps a generation counter, so output from a
-  process we killed is ignored.
+- A reader thread parses `out_time_us=` from `-progress`. That counts audio
+  handed to the output, which runs up to ~1.4 s ahead of what you hear (see
+  Output buffer), so it is not the position. `_sync_pos()` uses the clock
+  instead: position = start offset + time since the first progress line
+  (`audio_at`), capped at out time and at the track's duration. If out time
+  ever falls behind the clock the output ran dry, so `audio_at` re-anchors to
+  it. Pause, volume respawns and `get_status` all sync first, so a respawn
+  starts where you are, not ~1 s ahead. Each spawn bumps a generation counter,
+  so output from a process we killed is ignored.
 - Clean exit advances the in-memory queue (Cast semantics); end of queue is
   `STOPPED`. A non-zero exit within 1 s skips the file with "Couldn't play that
   file — skipped it."; if every track fails in a row it stops.
@@ -63,7 +70,9 @@ ffmpeg reads the track file directly (no HTTP):
   `RESUME_MIN_POS` rule on start. Sleep timer = engine timer that stops.
 - **Stall watchdog:** a hung ffmpeg (device unplugged) may never exit. A
   per-spawn watchdog thread kills the process if PLAYING and `out_time_us` has
-  not advanced for `STALL_SECS` (5 s), then runs the normal non-zero-exit path
+  not advanced for `STALL_SECS` (5 s), counted from when the audio already
+  queued should have finished (a low-sample-rate track tail can play for
+  several seconds after its last progress line), then runs the normal non-zero-exit path
   (device gone -> "no longer connected", else skip). It is tied to the
   generation counter, so pause/seek/volume respawns retire it.
 - **Duration probe:** library tracks carry no duration, so when a track
@@ -104,7 +113,20 @@ ffmpeg's `audiotoolbox` muxer keeps exactly two AudioQueue buffers, each sized t
 the incoming packet (~25 ms of pcm), so only ~50 ms is queued and any scheduling
 hiccup is audible. The muxer has no buffer option, so `build_argv` appends
 `asetnsamples=n=12288:p=0` (`OUTPUT_FRAME_SAMPLES`) to the filter chain: ~0.55 s
-queued at 44.1 kHz, and `p=0` avoids padding the last frame with silence.
+queued at 44.1 kHz (the buffer is a sample count, so it lasts longer at lower
+sample rates: ~3 s at 8 kHz).
+
+On exit the muxer calls `AudioQueueDispose(queue, true)` without flushing, so
+whatever is still queued is dropped. `apad=pad_len=24576` (`OUTPUT_PAD_SAMPLES`,
+two buffers) adds trailing silence so only silence is lost; tracks may end with
+up to one buffer of extra silence.
+
+Measured with ffmpeg 9.1: besides the two AudioQueue buffers, ffmpeg's threaded
+muxer holds a few more packets, so `out_time_us` leads the audible position by
+~0.3-1.4 s at 44.1 kHz (it was ~0.1-0.2 s with the default packet size). Hence
+the clock-based position above. `-stats_period 0.1` makes the first progress
+line arrive within 0.1 s of the first sound; both it and the audiotoolbox
+output need ffmpeg 4.4 or later.
 
 ## Gotchas
 

@@ -2493,9 +2493,23 @@ class DraaiTests(unittest.TestCase):
         self.assertEqual(
             draai.local.build_argv("ffmpeg", "/m/a.mp3", 12.5, 30, 2),
             ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-             "-ss", "12.500", "-i", "/m/a.mp3", "-vn", "-af", "volume=0.300,asetnsamples=n=12288:p=0",
+             "-ss", "12.500", "-i", "/m/a.mp3", "-vn",
+             "-af", "volume=0.300,apad=pad_len=24576,asetnsamples=n=12288:p=0",
              "-f", "audiotoolbox", "-audio_device_index", "2",
-             "-progress", "pipe:1", "-"])
+             "-stats_period", "0.1", "-progress", "pipe:1", "-"])
+
+    def _heard_for(self, spk, pr, secs, ahead=1.3):
+        """Pretend `secs` of audio has been heard while ffmpeg's out_time runs
+        `ahead` of it, as the real audiotoolbox output does."""
+        p = draai.local.players[spk["uuid"]]
+        pr.feed("out_time_us=1000\n")
+        self.assertTrue(wait_for(lambda: p.audio_at is not None))
+        with p.lock:
+            p.audio_at -= secs
+        us = int(round((secs + ahead) * 1e6))
+        pr.feed("out_time_us=%d\n" % us)
+        self.assertTrue(wait_for(lambda: p.last_us == us))
+        return p
 
     def test_local_play_spawns_on_jabra_index(self):
         spk, ids, spawned = self._local_setup()
@@ -2519,8 +2533,8 @@ class DraaiTests(unittest.TestCase):
     def test_local_pause_resume_respawns_at_position(self):
         spk, ids, spawned = self._local_setup()
         draai.local.local_play_tracks(spk, ids)
-        spawned[0].feed("out_time_us=61000000\n")
-        self.assertTrue(wait_for(lambda: draai.local.local_get_status(spk)["position"] == "0:01:01"))
+        self._heard_for(spk, spawned[0], 61)
+        self.assertEqual(draai.local.local_get_status(spk)["position"], "0:01:01")
         draai.local.local_cmd(spk, "pause")
         self.assertTrue(spawned[0].killed)
         st = draai.local.local_get_status(spk)
@@ -2530,8 +2544,43 @@ class DraaiTests(unittest.TestCase):
         draai.local.local_cmd(spk, "resume")
         self.assertEqual(len(spawned), 2)
         a = spawned[1].argv
-        self.assertEqual(a[a.index("-ss") + 1], "61.000")
+        self.assertAlmostEqual(float(a[a.index("-ss") + 1]), 61.0, delta=0.1)
         self.assertIn("/m/t0.mp3", a)
+
+    def test_local_volume_change_resumes_at_heard_position(self):
+        """out_time_us runs ~1.3 s ahead of what you hear; a respawn must not skip that."""
+        spk, ids, spawned = self._local_setup()
+        draai.local.local_play_tracks(spk, ids)
+        self._heard_for(spk, spawned[0], 30, ahead=1.4)
+        self.addCleanup(sp.config.__setitem__, "local_volume", {})
+        draai.local.local_set_volume(spk, 50)
+        self.assertTrue(wait_for(lambda: len(spawned) == 2))
+        a = spawned[1].argv
+        self.assertAlmostEqual(float(a[a.index("-ss") + 1]), 30.0, delta=0.5)
+
+    def test_local_position_follows_output_after_underrun(self):
+        spk, ids, spawned = self._local_setup()
+        draai.local.local_play_tracks(spk, ids)
+        p = self._heard_for(spk, spawned[0], 10, ahead=1.0)
+        with p.lock:
+            p.audio_at -= 5                                 # output stalled: clock 15 s, out_time 11.4
+        spawned[0].feed("out_time_us=11400000\n")
+        self.assertTrue(wait_for(lambda: p.last_us == 11400000))
+        self.assertAlmostEqual(draai.local.local_get_status(spk)["pos"], 11.4, delta=0.1)
+        spawned[0].feed("out_time_us=12800000\n")          # flowing again, ~1.4 s queued
+        self.assertTrue(wait_for(lambda: p.last_us == 12800000))
+        self.assertAlmostEqual(draai.local.local_get_status(spk)["pos"], 11.4, delta=0.2)
+
+    def test_local_stall_watchdog_waits_for_queued_audio(self):
+        """A low sample rate track tail plays for seconds after the last progress."""
+        draai.local.STALL_SECS = 0.2
+        spk, ids, spawned = self._local_setup()
+        draai.local.local_play_tracks(spk, ids)
+        spawned[0].feed("out_time_us=600000\n")           # 0.6 s queued, then nothing on the pipe
+        time.sleep(0.5)
+        self.assertEqual(len(spawned), 1)
+        self.assertFalse(spawned[0].killed)
+        self.assertTrue(wait_for(lambda: spawned[0].killed))
 
     def test_local_volume_debounced(self):
         spk, ids, spawned = self._local_setup()
@@ -2540,7 +2589,7 @@ class DraaiTests(unittest.TestCase):
             draai.local.local_set_volume(spk, v)
         time.sleep(0.45)
         self.assertEqual(len(spawned), 2)
-        self.assertIn("volume=0.490,asetnsamples=n=12288:p=0", spawned[1].argv)
+        self.assertIn("volume=0.490,apad=pad_len=24576,asetnsamples=n=12288:p=0", spawned[1].argv)
         self.assertEqual(sp.config["local_volume"]["MAC_JABRA-OUT"], 49)
 
     def test_local_device_gone_stops_with_sentence(self):
@@ -2608,8 +2657,8 @@ class DraaiTests(unittest.TestCase):
         draai.local._probe_duration = lambda path: 3600.0
         draai.local.local_play_tracks(spk, ids)
         self.assertTrue(wait_for(lambda: draai.local.local_get_status(spk)["duration"] == "1:00:00"))
-        spawned[0].feed("out_time_us=700000000\n")
-        self.assertTrue(wait_for(lambda: draai.local.local_get_status(spk)["position"] == "0:11:40"))
+        self._heard_for(spk, spawned[0], 700)
+        self.assertEqual(draai.local.local_get_status(spk)["position"], "0:11:40")
         st = draai.backends.get_status(dict(spk, backend="local"))
         self.assertEqual(st["duration"], "1:00:00")
         self.assertEqual(sp.positions[ids[0]], 700)
@@ -2838,8 +2887,8 @@ class DraaiTests(unittest.TestCase):
         spk, ids, spawned = self._local_setup()
         sp.tracks_by_id[ids[0]]["duration"] = 3600
         draai.local.local_play_tracks(spk, ids)
-        spawned[0].feed("out_time_us=700000000\n")
-        self.assertTrue(wait_for(lambda: draai.local.local_get_status(spk)["position"] == "0:11:40"))
+        self._heard_for(spk, spawned[0], 700)
+        self.assertEqual(draai.local.local_get_status(spk)["position"], "0:11:40")
         self.addCleanup(sp.positions.clear)
         st = draai.backends.get_status(dict(spk, backend="local"))
         self.assertEqual(st["track_id"], ids[0])
